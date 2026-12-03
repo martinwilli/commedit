@@ -1041,7 +1041,6 @@ impl Repo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn squash_into_inner(
         &mut self,
         sources: Vec<CommitId>,

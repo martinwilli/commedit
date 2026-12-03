@@ -9,7 +9,7 @@ use std::path::Path;
 use commedit_engine::history::history;
 use commedit_engine::index_cache::IndexCache;
 use commedit_engine::repo::Repo;
-use common::{git, git_log_subjects, init_repo};
+use common::{git, git_log_subjects, git_log_subjects_of, init_repo};
 
 /// Open `dir` with the index cache rooted at `cache_base`, flushing it back at the
 /// end of the closure so the entry is populated for the next open.
@@ -99,5 +99,75 @@ fn a_primed_session_can_rewrite_history() {
         git_log_subjects(dir),
         vec!["second reworded".to_string(), "first".to_string()],
         "the rewrite from the primed session reached git"
+    );
+}
+
+/// A cache entry carries the whole jj view of the session that flushed it, so a
+/// branch an earlier session imported lingers as a bookmark. A rewrite below it
+/// moves that stale bookmark jj-only (its export fails, as the branch isn't
+/// editable there), and once git moves the branch out of band, a later primed
+/// import of it merges both sides into a conflicted bookmark that refuses every
+/// rewrite. The open must fall back to a cold one instead.
+#[test]
+fn a_primed_open_falls_back_when_the_import_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cache = tempfile::tempdir().unwrap();
+    let cache_base = cache.path();
+
+    init_repo(
+        dir,
+        &[("a.txt", "a\n", "first"), ("b.txt", "b\n", "second")],
+    );
+    git(dir, &["checkout", "-q", "-b", "stack"]);
+    std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+    git(dir, &["add", "c.txt"]);
+    git(dir, &["commit", "-q", "-m", "third"]);
+    git(dir, &["checkout", "-q", "main"]);
+
+    // Session A on `stack` (off-worktree): the flushed entry now knows `stack`.
+    let mut a =
+        Repo::open_branch(dir, IndexCache::At(cache_base), Some("stack")).expect("open stack");
+    a.flush_index_cache();
+    drop(a);
+
+    // Session B on `main`, primed: rewording `second` rebases the stale `stack`
+    // bookmark along, jj-only, and the flush persists that view.
+    let mut b = Repo::open_with_cache(dir, IndexCache::At(cache_base)).expect("open main");
+    let head = b.head_commit_id().expect("head");
+    let second = history(&b.repo, &head).expect("history")[0].id.clone();
+    b.rewrite_message(&second, "second reworded")
+        .expect("reword on main");
+    b.flush_index_cache();
+    drop(b);
+
+    // Out of band, `stack` moves in git.
+    git(dir, &["checkout", "-q", "stack"]);
+    git(dir, &["commit", "-q", "--amend", "-m", "third amended"]);
+    git(dir, &["checkout", "-q", "main"]);
+
+    // Session C on `stack`, primed from the poisoned entry: it must still edit.
+    let mut c =
+        Repo::open_branch(dir, IndexCache::At(cache_base), Some("stack")).expect("reopen stack");
+    let head = c.head_commit_id().expect("head");
+    let tip = history(&c.repo, &head).expect("history")[0].id.clone();
+    c.rewrite_message(&tip, "third reworded")
+        .expect("reword on stack after a conflicted primed import");
+    c.flush_index_cache();
+    drop(c);
+
+    assert_eq!(
+        git_log_subjects_of(dir, "stack"),
+        vec![
+            "third reworded".to_string(),
+            "second".to_string(),
+            "first".to_string()
+        ],
+        "the rewrite reached git's stack"
+    );
+    assert_eq!(
+        git_log_subjects(dir),
+        vec!["second reworded".to_string(), "first".to_string()],
+        "main kept session B's reword"
     );
 }

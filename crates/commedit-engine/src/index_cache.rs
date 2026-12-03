@@ -43,6 +43,12 @@
 //! a clean cold open after [`Handle::invalidate`]ing the bad entry — which the next
 //! flush repopulates in the current format. So the version stamp below is a
 //! fast-path hint; the fallback is the real guarantee.
+//!
+//! The same fallback covers stale *view* state, which loads fine but would break
+//! the session: the entry carries the bookmarks of every branch an earlier session
+//! imported, and one an earlier rewrite moved jj-only conflicts with a later git
+//! move of that branch on import. A primed import that leaves an editable branch's
+//! bookmark conflicted is treated as an unusable entry, too.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

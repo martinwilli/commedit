@@ -222,11 +222,13 @@ impl Repo {
     /// they never touch the user's real cache.
     ///
     /// When a valid cached entry exists it is primed into this session's temp dir
-    /// and loaded ([`Self::load_detached`]); otherwise — or if the primed load
-    /// fails for any reason — it falls back to a clean cold [`Self::init_detached`],
-    /// discarding the bad entry. Caching only ever makes the open faster, never
-    /// fail. Either way the session holds a shared lock on the cache entry and
-    /// flushes its (now up-to-date) index back at close.
+    /// and loaded ([`Self::load_detached`]); otherwise — or if the primed load or
+    /// import fails for any reason, including an import that leaves an editable
+    /// branch's bookmark conflicted over stale cached state — it falls back to a
+    /// clean cold [`Self::init_detached`], discarding the bad entry. Caching only
+    /// ever makes the open faster, never fail. Either way the session holds a
+    /// shared lock on the cache entry and flushes its (now up-to-date) index back
+    /// at close.
     pub fn open_with_cache(
         workspace_root: &Path,
         cache: crate::index_cache::IndexCache,
@@ -338,37 +340,44 @@ impl Repo {
                 .context("creating temporary jj workspace")
         };
 
-        // Prime + load from the cache when a valid entry exists; else cold-init.
-        // On any failure of the primed path, discard the entry and cold-init in a
-        // fresh workdir — the cache must never break an open.
+        // A cold open: an empty jj repo in a fresh workdir, then the full import.
+        let cold_open = || -> Result<(TempDir, Workspace, Arc<ReadonlyRepo>)> {
+            let workdir = new_workdir()?;
+            let (workspace, repo) =
+                Self::init_detached(&settings, workspace_root, workdir.path(), &edited)?;
+            let repo = Self::import_refs(&repo, &edited)?;
+            Ok((workdir, workspace, repo))
+        };
+
+        // Prime + load + import from the cache when a valid entry exists; else
+        // open cold. On any failure of the primed path, discard the entry and open
+        // cold in a fresh workdir — the cache must never break an open. That
+        // includes an import that leaves an editable bookmark conflicted: the
+        // primed view may carry a stale, jj-only move of that bookmark from an
+        // earlier session, while a cold open starts from an empty view.
         let (workdir, workspace, repo) = match &cache_handle {
             Some(handle) if handle.valid => {
                 let workdir = new_workdir()?;
-                let primed = handle.prime(workdir.path()).and_then(|()| {
-                    Self::load_detached(&settings, workspace_root, workdir.path(), &edited)
-                });
+                let primed = handle
+                    .prime(workdir.path())
+                    .and_then(|()| {
+                        Self::load_detached(&settings, workspace_root, workdir.path(), &edited)
+                    })
+                    .and_then(|(workspace, repo)| {
+                        let repo = Self::import_refs(&repo, &edited)?;
+                        Self::ensure_bookmarks_resolved(&repo, &edited)?;
+                        Ok((workspace, repo))
+                    });
                 match primed {
                     Ok((workspace, repo)) => (workdir, workspace, repo),
                     Err(e) => {
                         eprintln!("commedit: index cache unusable ({e}); rebuilding from scratch");
                         handle.invalidate();
-                        let workdir = new_workdir()?;
-                        let (workspace, repo) = Self::init_detached(
-                            &settings,
-                            workspace_root,
-                            workdir.path(),
-                            &edited,
-                        )?;
-                        (workdir, workspace, repo)
+                        cold_open()?
                     }
                 }
             }
-            _ => {
-                let workdir = new_workdir()?;
-                let (workspace, repo) =
-                    Self::init_detached(&settings, workspace_root, workdir.path(), &edited)?;
-                (workdir, workspace, repo)
-            }
+            _ => cold_open()?,
         };
 
         let mut this = Self {
@@ -388,7 +397,6 @@ impl Repo {
             _workdir: workdir,
             index_cache: cache_handle,
         };
-        this.import_git()?;
         // The worktree-bound tail only makes sense when the edited branch *is* the
         // checked-out one. Off-worktree there is no working copy to anchor and the
         // user's HEAD must stay put, so skip re-attaching HEAD, collapsing the @
@@ -1240,6 +1248,12 @@ impl Repo {
         Ok(())
     }
 
+    /// [`Self::import_refs`] into this session's own view.
+    fn import_git(&mut self) -> Result<()> {
+        self.repo = Self::import_refs(&self.repo, &self.edited)?;
+        Ok(())
+    }
+
     /// Pull git HEAD and the **checked-out branch's** local ref into jj's view as
     /// a single transaction. No-op (empty operation) when jj is already in sync
     /// with git.
@@ -1266,13 +1280,17 @@ impl Repo {
     /// nothing, so only the HEAD import runs — there is no branch to edit anyway.
     /// `record_synthetic_predecessors: false` keeps imported commits free of
     /// jj-only predecessor metadata.
-    fn import_git(&mut self) -> Result<()> {
-        let edited_short: Vec<String> = self
-            .edited
+    ///
+    /// An associated fn over a `repo` and editable set not yet owned by a session,
+    /// so [`Self::open_multi`] can import (and vet the result) before it settles on
+    /// a primed or a cold open; [`Self::import_git`] is the session wrapper.
+    /// Returns the repo at the committed import operation.
+    fn import_refs(repo: &Arc<ReadonlyRepo>, edited: &EditableSet) -> Result<Arc<ReadonlyRepo>> {
+        let edited_short: Vec<String> = edited
             .refs()
             .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
             .collect();
-        let mut tx = self.repo.start_transaction();
+        let mut tx = repo.start_transaction();
         // HEAD comes from the session git dir (the backend's own repo), as seeded
         // by `seed_session_head`. `git::import_head` would instead open a repo at
         // a workdir, i.e. the user's `.git`, which shares no common dir with ours.
@@ -1302,8 +1320,27 @@ impl Repo {
         ))
         .context("importing the editable branches")?;
         pollster::block_on(tx.repo_mut().rebase_descendants()).context("rebasing after import")?;
-        self.repo =
-            pollster::block_on(tx.commit("import git refs")).context("committing import")?;
+        pollster::block_on(tx.commit("import git refs")).context("committing import")
+    }
+
+    /// Refuse a primed import that left an editable bookmark conflicted, so
+    /// [`Self::open_multi`] falls back to a cold open. The cached view carries the
+    /// bookmarks of every branch an earlier session imported; a rewrite there can
+    /// move one jj-only (its export fails, as that session doesn't edit it), and
+    /// once git moves the branch too, the import merges both moves into a
+    /// conflicted bookmark that [`Self::ensure_branch_exportable`] would refuse to
+    /// rewrite for the whole session.
+    fn ensure_bookmarks_resolved(repo: &ReadonlyRepo, edited: &EditableSet) -> Result<()> {
+        for full in edited.refs() {
+            let short = full.strip_prefix("refs/heads/").unwrap_or(full);
+            let name: RefNameBuf = short.into();
+            if repo.view().get_local_bookmark(&name).has_conflict() {
+                anyhow::bail!(
+                    "branch '{short}' came out of the import conflicted, as the cache \
+                     held stale state for it"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use jj_lib::backend::{CommitId, CopyId, MergedTreeValue, TreeValue};
-use jj_lib::matchers::FilesMatcher;
-use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::repo::Repo as _;
@@ -262,13 +260,17 @@ pub(crate) fn splice_paths_from_tree(
     for path in paths {
         let repo_path = RepoPathBuf::from_internal_string(path).context("invalid path")?;
         // `path_value` yields `Merge::absent()` for a path missing in `source`,
-        // which `set_or_remove` turns into a deletion.
+        // which `set_or_remove_merge` turns into a deletion.
         let value = pollster::block_on(source.path_value(&repo_path)).context("reading path")?;
         entries.push((repo_path, value));
     }
     let mut builder = MergedTreeBuilder::new(base_tree);
     for (repo_path, value) in entries {
-        builder.set_or_remove(repo_path, value);
+        // A conflicted value only splices onto a base of the same conflict arity.
+        let path = repo_path.as_internal_file_string().to_string();
+        builder
+            .set_or_remove_merge(repo_path, value)
+            .with_context(|| format!("can't take the conflicted '{path}' as a whole file"))?;
     }
     pollster::block_on(builder.write_tree()).context("writing tree")
 }
@@ -287,7 +289,7 @@ pub(crate) fn splice_edits_into_tree(
     // Write each new blob and gather the spliced (path, value) pairs up front,
     // while `base_tree` is still borrowable for the metadata lookups; then move
     // it into the builder.
-    let mut entries: Vec<(RepoPathBuf, MergedTreeValue)> = Vec::with_capacity(edits.len());
+    let mut entries: Vec<(RepoPathBuf, Option<TreeValue>)> = Vec::with_capacity(edits.len());
     for edit in edits {
         let repo_path = RepoPathBuf::from_internal_string(&edit.path).context("invalid path")?;
         let value = match &edit.content {
@@ -296,14 +298,14 @@ pub(crate) fn splice_edits_into_tree(
                 let mut reader: &[u8] = content.as_bytes();
                 let file_id = pollster::block_on(store.write_file(&repo_path, &mut reader))
                     .context("writing file blob")?;
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id: file_id,
                     executable,
                     copy_id,
                 })
             }
             // An absent value removes the path (a no-op if it isn't there).
-            None => Merge::absent(),
+            None => None,
         };
         entries.push((repo_path, value));
     }
@@ -318,20 +320,15 @@ pub(crate) fn splice_edits_into_tree(
 /// so a content edit preserves them. Defaults for a path that isn't a resolved
 /// file (e.g. newly added).
 pub(crate) fn existing_file_meta(base_tree: &MergedTree, repo_path: &RepoPath) -> (bool, CopyId) {
-    let matcher = FilesMatcher::new([repo_path]);
-    for (_path, value) in base_tree.entries_matching(&matcher) {
-        if let Ok(merged) = value {
-            if let Some(TreeValue::File {
-                executable,
-                copy_id,
-                ..
-            }) = merged.into_resolved().ok().flatten()
-            {
-                return (executable, copy_id);
-            }
-        }
+    let value = pollster::block_on(base_tree.path_value(repo_path)).ok();
+    match value.and_then(|merged| merged.into_resolved().ok().flatten()) {
+        Some(TreeValue::File {
+            executable,
+            copy_id,
+            ..
+        }) => (executable, copy_id),
+        _ => (false, CopyId::placeholder()),
     }
-    (false, CopyId::placeholder())
 }
 
 /// Read a path's UTF-8 content from `tree` (reusing [`crate::diff::read_text`]).

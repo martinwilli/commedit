@@ -27,10 +27,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use jj_lib::backend::{CommitId, MergedTreeValue, Signature, TreeValue};
+use futures::StreamExt as _;
+use jj_lib::backend::{CommitId, Signature, TreeValue};
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::{EverythingMatcher, FilesMatcher, Matcher};
-use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId;
@@ -281,7 +281,8 @@ impl Repo {
             .store()
             .get_commit(&parents[0])
             .context("loading the working-copy base commit")?;
-        let mut paths: Vec<RepoPathBuf> = base.tree().entries().map(|(path, _)| path).collect();
+        let mut paths: Vec<RepoPathBuf> =
+            block_on(base.tree().entries().map(|(path, _)| path).collect());
         paths.extend(extra.iter().cloned());
         Ok(Box::new(FilesMatcher::new(paths)))
     }
@@ -577,20 +578,20 @@ impl Repo {
         let base_tree = commit.tree();
 
         let store = self.repo.store().clone();
-        let value: MergedTreeValue = match new_content {
+        let value = match new_content {
             Some(content) => {
                 let (executable, copy_id) = crate::tree::existing_file_meta(&base_tree, &repo_path);
                 let mut reader: &[u8] = content.as_bytes();
                 let file_id = block_on(store.write_file(&repo_path, &mut reader))
                     .context("writing file blob")?;
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id: file_id,
                     executable,
                     copy_id,
                 })
             }
             // Absent value: remove the path from the entry's tree.
-            None => Merge::absent(),
+            None => None,
         };
         let mut builder = MergedTreeBuilder::new(base_tree);
         builder.set_or_remove(repo_path, value);

@@ -642,7 +642,11 @@ impl Repo {
 
         let mut builder = MergedTreeBuilder::new(tree);
         for (path, merged_value) in entries {
-            builder.set_or_remove(path, merged_value);
+            // Every value is either resolved or still carries the conflict it was
+            // read from, so it matches the tree's arity.
+            builder
+                .set_or_remove_merge(path, merged_value)
+                .context("splicing a resolution into the conflicted tree")?;
         }
         let new_tree = block_on(builder.write_tree()).context("writing resolved tree")?;
 
@@ -1085,7 +1089,7 @@ impl Repo {
         }
         let tree = commit.tree();
         let mut files = Vec::new();
-        for (path, value) in tree.conflicts() {
+        for (path, value) in block_on(tree.conflicts().collect::<Vec<_>>()) {
             let value = value.context("reading conflict entry")?;
             files.push(ConflictedPath {
                 path,
@@ -1493,7 +1497,7 @@ impl Repo {
         };
         let mut originals: HashMap<ChangeId, (MergedTree, MergedTree)> = HashMap::new();
         for (change_id, c) in self.original_commits(&pre_tips, restored)? {
-            let parent_tree = block_on(c.parent_tree(self.repo.as_ref()))
+            let parent_tree = block_on(c.parent_tree(self.repo.index()))
                 .context("reading an original parent tree")?;
             originals.insert(change_id, (parent_tree, c.tree()));
         }
@@ -1958,7 +1962,7 @@ fn same_merged_content(a: &MergedTree, b: &MergedTree) -> Result<bool> {
     if a.tree_ids() == b.tree_ids() {
         return Ok(true);
     }
-    let entries = block_on(a.diff_stream(b, &EverythingMatcher).collect::<Vec<_>>());
+    let entries = block_on(a.diff(b, &EverythingMatcher).collect::<Vec<_>>());
     for entry in entries {
         let diff = entry.values.context("comparing trees")?;
         let (before, after) = (diff.before.simplify(), diff.after.simplify());

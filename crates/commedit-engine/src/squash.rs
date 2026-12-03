@@ -810,8 +810,8 @@ impl Repo {
             .and_then(|id| tx.repo().store().get_commit(&id).ok());
         let remaining = match wc {
             Some(wc) => {
-                let parent_tree =
-                    pollster::block_on(wc.parent_tree(tx.repo())).context("reading @'s parent")?;
+                let parent_tree = pollster::block_on(wc.parent_tree(tx.repo().index()))
+                    .context("reading @'s parent")?;
                 wc.tree().tree_ids_and_labels() != parent_tree.tree_ids_and_labels()
             }
             None => false,
@@ -883,7 +883,7 @@ impl Repo {
         let dest_commit = store
             .get_commit(dest)
             .context("loading destination commit")?;
-        let source_parent_tree = pollster::block_on(source_commit.parent_tree(self.repo.as_ref()))
+        let source_parent_tree = pollster::block_on(source_commit.parent_tree(self.repo.index()))
             .context("loading source parent tree")?;
 
         // Read the source's change for `path` and pull its text on both sides; the
@@ -1077,7 +1077,7 @@ impl Repo {
         let sels: Vec<CommitWithSelection> = source_commits
             .iter()
             .map(|c| {
-                let parent_tree = pollster::block_on(c.parent_tree(self.repo.as_ref()))
+                let parent_tree = pollster::block_on(c.parent_tree(self.repo.index()))
                     .context("loading source parent tree")?;
                 Ok(CommitWithSelection {
                     commit: c.clone(),

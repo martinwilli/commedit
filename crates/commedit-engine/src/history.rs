@@ -7,9 +7,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use futures::StreamExt;
-use jj_lib::backend::{ChangeId, CommitId, Timestamp};
+use jj_lib::backend::{ChangeId, CommitId, MillisSinceEpoch, Timestamp};
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo::{ReadonlyRepo, Repo};
@@ -73,10 +73,16 @@ impl CommitInfo {
 /// Format a jj [`Timestamp`] as `YYYY-MM-DD HH:MM:SS ±HHMM` in its own recorded
 /// time zone — the shape [`parse_timestamp`] reads back.
 pub fn format_timestamp(ts: &Timestamp) -> String {
-    match ts.to_datetime() {
-        Ok(dt) => dt.format("%Y-%m-%d %H:%M:%S %z").to_string(),
-        Err(_) => String::new(),
-    }
+    // jj-lib speaks jiff now; convert from its public fields the way its old
+    // chrono helper did, an out-of-range offset falling back to UTC.
+    let Some(utc) = DateTime::from_timestamp_millis(ts.timestamp.0) else {
+        return String::new();
+    };
+    let dt = match FixedOffset::east_opt(ts.tz_offset * 60) {
+        Some(offset) => utc.with_timezone(&offset),
+        None => utc.fixed_offset(),
+    };
+    dt.format("%Y-%m-%d %H:%M:%S %z").to_string()
 }
 
 /// Parse a timestamp edited in the UI back into a jj [`Timestamp`]. Accepts the
@@ -87,7 +93,10 @@ pub fn parse_timestamp(s: &str) -> Result<Timestamp> {
     let dt = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z")
         .or_else(|_| DateTime::parse_from_rfc3339(s))
         .with_context(|| format!("unrecognized date {s:?} (use YYYY-MM-DD HH:MM:SS ±HHMM)"))?;
-    Ok(Timestamp::from_datetime(dt))
+    Ok(Timestamp {
+        timestamp: MillisSinceEpoch(dt.timestamp_millis()),
+        tz_offset: dt.offset().local_minus_utc() / 60,
+    })
 }
 
 /// List the current branch's commits in topological order (newest first): the
@@ -170,9 +179,7 @@ fn collect_ancestors(
         .ancestors()
         .resolve_user_expression(repo, &symbol_resolver)
         .context("resolving history revset")?;
-    let revset = expression
-        .evaluate(repo)
-        .context("evaluating history revset")?;
+    let revset = expression.evaluate().context("evaluating history revset")?;
 
     let store = repo.store();
     let root = store.root_commit_id().clone();
@@ -283,7 +290,7 @@ pub fn history_range(
         .resolve_user_expression(repo, &symbol_resolver)
         .context("resolving rewritten-range revset")?;
     let revset = expression
-        .evaluate(repo)
+        .evaluate()
         .context("evaluating rewritten-range revset")?;
 
     let store = repo.store();

@@ -150,7 +150,9 @@ impl Repo {
         let domain = RevsetExpression::commits(vec![start_id.clone()])
             .ancestors()
             .resolve_user_expression(&*self.repo, &symbol_resolver)
-            .context("resolving blame domain")?;
+            .context("resolving blame domain")?
+            .into_inner()
+            .0;
 
         Ok(Some((start_id, domain, changes)))
     }
@@ -171,28 +173,28 @@ impl Repo {
             return Ok(None); // added file: no old side
         };
         let repo_path = RepoPathBuf::from_internal_string(&fc.path).context("invalid path")?;
+        let store = self.repo.store();
+        let start = store.get_commit(start_id).context("loading blame start")?;
         let mut annotator =
-            FileAnnotator::with_file_content(start_id, &repo_path, old_text.to_owned());
+            FileAnnotator::with_file_content(&start, &repo_path, old_text.to_owned());
         pollster::block_on(annotator.compute(&*self.repo, domain))
             .with_context(|| format!("blaming {}", fc.path))?;
 
         // Per old-file line, the originating commit (or `None` at a boundary),
         // deduped into `origins`.
-        let store = self.repo.store();
         let annotation = annotator.to_annotation();
         let mut origins: Vec<CommitInfo> = Vec::new();
         let mut index_of: HashMap<CommitId, usize> = HashMap::new();
         let mut lines: Vec<Option<usize>> = Vec::new();
         for (origin, _line) in annotation.lines() {
             match origin {
-                Ok(id) => {
-                    let idx = match index_of.get(id) {
+                Ok(commit) => {
+                    let idx = match index_of.get(commit.id()) {
                         Some(&i) => i,
                         None => {
-                            let commit = store.get_commit(id).context("loading blame origin")?;
                             let i = origins.len();
-                            origins.push(CommitInfo::from_commit(&commit));
-                            index_of.insert(id.clone(), i);
+                            origins.push(CommitInfo::from_commit(commit));
+                            index_of.insert(commit.id().clone(), i);
                             i
                         }
                     };

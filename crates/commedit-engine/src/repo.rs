@@ -11,6 +11,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use jj_lib::backend::{Backend, BackendInitError, CommitId};
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
+use jj_lib::default_backend_factories::{
+    default_index_store_initializer, default_op_heads_store_initializer,
+    default_op_store_initializer, default_submodule_store_initializer,
+    default_workspace_store_initializer,
+};
 use jj_lib::git::{self, GitImportOptions, GitRefKind, REMOTE_NAME_FOR_LOCAL_GIT_REPO};
 use jj_lib::git_backend::GitBackend;
 use jj_lib::local_working_copy::LocalWorkingCopyFactory;
@@ -20,7 +25,7 @@ use jj_lib::operation::Operation;
 use jj_lib::ref_name::{RefNameBuf, RemoteRefSymbol, WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
-use jj_lib::signing::Signer;
+use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::working_copy::WorkingCopyFactory;
 use jj_lib::workspace::Workspace;
 use tempfile::TempDir;
@@ -492,8 +497,11 @@ impl Repo {
             // `state_dir` and that session re-creates `git/` at the same
             // relative spot (see [`Self::load_detached`]), so `git_target` still
             // resolves. jj joins it onto `store_path` and canonicalizes.
+            let git_settings = settings
+                .git_backend_settings()
+                .map_err(BackendInitError::new)?;
             let backend =
-                GitBackend::init_external(settings, store_path, Path::new(RELATIVE_GIT_DIR))?;
+                GitBackend::init_external(&git_settings, store_path, Path::new(RELATIVE_GIT_DIR))?;
             Ok(Box::new(backend))
         };
 
@@ -501,11 +509,12 @@ impl Repo {
             settings,
             &repo_dir,
             &backend_initializer,
-            Signer::from_settings(settings)?,
-            ReadonlyRepo::default_op_store_initializer(),
-            ReadonlyRepo::default_op_heads_store_initializer(),
-            ReadonlyRepo::default_index_store_initializer(),
-            ReadonlyRepo::default_submodule_store_initializer(),
+            signer_from_settings(settings)?,
+            default_workspace_store_initializer(),
+            default_op_store_initializer(),
+            default_op_heads_store_initializer(),
+            default_index_store_initializer(),
+            default_submodule_store_initializer(),
         ))
         .context("initializing the jj repo")?;
 
@@ -539,6 +548,7 @@ impl Repo {
             repo.loader().clone(),
         )
         .context("assembling the jj workspace")?;
+        register_workspace_root(&repo, &workspace)?;
         Ok((workspace, repo))
     }
 
@@ -591,7 +601,7 @@ impl Repo {
         let loader =
             RepoLoader::init_from_file_system(settings, &repo_dir, &default_backend_factories())
                 .context("loading the primed jj repo")?;
-        let repo = pollster::block_on(loader.load_at_head())
+        let repo = pollster::block_on(loader.load_at_head(None))
             .context("loading the primed jj repo at head")?;
 
         // Reuse the cached index, but not the cached view: one entry serves every
@@ -634,6 +644,7 @@ impl Repo {
             repo.loader().clone(),
         )
         .context("assembling the jj workspace")?;
+        register_workspace_root(&repo, &workspace)?;
         Ok((workspace, repo))
     }
 
@@ -678,6 +689,7 @@ impl Repo {
             self.repo.loader().clone(),
         )
         .with_context(|| format!("assembling the jj workspace for worktree '{short}'"))?;
+        register_workspace_root(&self.repo, &workspace)?;
 
         let mut view = WorktreeView {
             workspace,
@@ -820,7 +832,7 @@ impl Repo {
         let Some(name) = self.current_bookmark() else {
             return Ok(());
         };
-        if !mut_repo.get_local_bookmark(&name).has_conflict() {
+        if mut_repo.get_local_bookmark(&name).is_resolved() {
             return Ok(());
         }
         let branch = self.target_branch_name().unwrap_or("the current branch");
@@ -1356,7 +1368,7 @@ impl Repo {
         for full in edited.refs() {
             let short = full.strip_prefix("refs/heads/").unwrap_or(full);
             let name: RefNameBuf = short.into();
-            if repo.view().get_local_bookmark(&name).has_conflict() {
+            if !repo.view().get_local_bookmark(&name).is_resolved() {
                 anyhow::bail!(
                     "branch '{short}' came out of the import conflicted, as the cache \
                      held stale state for it"
@@ -1691,7 +1703,17 @@ fn build_settings(workspace_root: &Path) -> Result<UserSettings> {
     );
     config
         .add_layer(ConfigLayer::parse(ConfigSource::User, &identity).context("parsing identity")?);
-    UserSettings::from_config(config).context("building user settings")
+    UserSettings::from_config_and_home_dir(config, None).context("building user settings")
+}
+
+/// Record a hand-assembled workspace's root in the repo's workspace store, as
+/// jj-lib's own workspace constructors do. Nothing in commedit reads it back,
+/// but it keeps the store in step with the workspaces the view carries.
+fn register_workspace_root(repo: &ReadonlyRepo, workspace: &Workspace) -> Result<()> {
+    repo.loader()
+        .workspace_store()
+        .add(workspace.workspace_name(), workspace.workspace_root())
+        .context("registering the jj workspace")
 }
 
 /// Resolve one committer identity field (name or email) the way git resolves the
@@ -1785,7 +1807,7 @@ mod tests {
         let name = repo.current_bookmark().expect("on a branch");
         tx.repo_mut()
             .set_local_bookmark_target(&name, RefTarget::from_legacy_form([], [a, b]));
-        assert!(tx.repo_mut().get_local_bookmark(&name).has_conflict());
+        assert!(!tx.repo_mut().get_local_bookmark(&name).is_resolved());
 
         let err = repo
             .ensure_branch_exportable(tx.repo_mut())

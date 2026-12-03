@@ -48,7 +48,8 @@ pub fn commit_changes(repo: &ReadonlyRepo, commit_id: &CommitId) -> Result<Vec<F
     let store = repo.store().clone();
     let commit = store.get_commit(commit_id).context("loading commit")?;
     let new_tree = commit.tree();
-    let parent_tree = pollster::block_on(commit.parent_tree(repo)).context("parent tree")?;
+    let parent_tree =
+        pollster::block_on(commit.parent_tree(repo.index())).context("parent tree")?;
     tree_changes(&store, &parent_tree, &new_tree)
 }
 
@@ -63,7 +64,7 @@ pub fn tree_changes(
 ) -> Result<Vec<FileChange>> {
     let entries = pollster::block_on(
         old_tree
-            .diff_stream(new_tree, &EverythingMatcher)
+            .diff(new_tree, &EverythingMatcher)
             .collect::<Vec<_>>(),
     );
 
@@ -123,12 +124,13 @@ pub fn combined_changes(
     let first_commit = store
         .get_commit(first)
         .context("loading the oldest commit")?;
-    let base = pollster::block_on(first_commit.parent_tree(repo)).context("parent tree")?;
+    let base = pollster::block_on(first_commit.parent_tree(repo.index())).context("parent tree")?;
 
     let mut acc = base.clone();
     for id in commit_ids {
         let commit = store.get_commit(id).context("loading a commit")?;
-        let parent_tree = pollster::block_on(commit.parent_tree(repo)).context("parent tree")?;
+        let parent_tree =
+            pollster::block_on(commit.parent_tree(repo.index())).context("parent tree")?;
         acc = pollster::block_on(MergedTree::merge(Merge::from_vec(vec![
             (acc, "combined so far".to_string()),
             (parent_tree, "before the commit".to_string()),

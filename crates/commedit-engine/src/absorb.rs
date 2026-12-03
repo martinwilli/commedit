@@ -207,6 +207,8 @@ impl Repo {
                 .ancestors()
                 .resolve_user_expression(&*self.repo, &symbol_resolver)
                 .context("resolving the absorb domain")?
+                .into_inner()
+                .0
         };
 
         let selected = block_on(split_hunks_to_trees(
@@ -314,8 +316,8 @@ impl Repo {
                 .and_then(|id| tx.repo().store().get_commit(&id).ok());
             match wc {
                 Some(wc) => {
-                    let parent_tree =
-                        block_on(wc.parent_tree(tx.repo())).context("reading @'s parent tree")?;
+                    let parent_tree = block_on(wc.parent_tree(tx.repo().index()))
+                        .context("reading @'s parent tree")?;
                     let remaining =
                         wc.tree().tree_ids_and_labels() != parent_tree.tree_ids_and_labels();
                     (remaining, wc.parent_ids().first().cloned())

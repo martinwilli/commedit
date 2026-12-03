@@ -352,9 +352,9 @@ impl Repo {
         // Prime + load + import from the cache when a valid entry exists; else
         // open cold. On any failure of the primed path, discard the entry and open
         // cold in a fresh workdir — the cache must never break an open. That
-        // includes an import that leaves an editable bookmark conflicted: the
-        // primed view may carry a stale, jj-only move of that bookmark from an
-        // earlier session, while a cold open starts from an empty view.
+        // includes an import that leaves an editable bookmark conflicted, should
+        // stale view state from an earlier session ever make it past the view
+        // reset in `load_detached`.
         let (workdir, workspace, repo) = match &cache_handle {
             Some(handle) if handle.valid => {
                 let workdir = new_workdir()?;
@@ -547,16 +547,17 @@ impl Repo {
     /// its already-built commit index — see [`crate::index_cache`]). The
     /// counterpart to [`Self::init_detached`]: instead of initializing an empty jj
     /// repo and indexing HEAD's whole ancestry from scratch, it loads the persisted
-    /// index, so the following [`Self::import_git`] only has to index the commits
+    /// index, so the following [`Self::import_refs`] only has to index the commits
     /// added since the cache was written (usually none to a handful) — turning a
     /// ~30s cold open of a huge history into a ~1s incremental one.
     ///
     /// The `repo/` tree is already in place; this re-creates the session-local bits
     /// that are *not* cached and must be fresh per session: the shared git dir
     /// (objects symlinked to the user's ODB, HEAD seeded) at the relative location
-    /// `repo/store/git_target` points at, and an empty working-copy state. The open
-    /// tail (`reattach`/`collapse`/`snapshot`) then reconciles `@` onto the user's
-    /// live HEAD exactly as on a cold open, so the rest of the session is identical.
+    /// `repo/store/git_target` points at, an empty working-copy state, and the jj
+    /// view, reset to the one a cold open starts from. Only the index carries over,
+    /// so the import and the open tail (`reattach`/`collapse`/`snapshot`) run
+    /// exactly as on a cold open, and the rest of the session is identical.
     ///
     /// Fallible by design: a corrupt/partial cache, an index referencing an object
     /// the user has since GC'd, or a jj-lib on-disk format change all surface here
@@ -593,9 +594,28 @@ impl Repo {
         let repo = pollster::block_on(loader.load_at_head())
             .context("loading the primed jj repo at head")?;
 
-        // Attach a *fresh* working copy at the loaded head op; `Repo::open`'s
-        // collapse + snapshot re-anchor `@` onto the user's current HEAD, so the
-        // primed view's stale `@`/bookmark don't matter.
+        // Reuse the cached index, but not the cached view: one entry serves every
+        // branch of the repo, so the view holds the bookmarks, git refs and heads of
+        // whatever earlier sessions imported. jj would rebase those along jj-only on
+        // a rewrite, and a later import of such a branch could then come out
+        // conflicted. So reset the view to the one `init_detached` starts from (the
+        // default workspace on the root commit), letting the import run as on a cold
+        // open. The index is commit-keyed and only grows, so this view-only op
+        // leaves it warm: the import still indexes just the commits new since.
+        let mut tx = repo.start_transaction();
+        let root = repo.store().root_commit();
+        tx.repo_mut()
+            .set_view(jj_lib::op_store::View::make_root(root.id().clone()));
+        pollster::block_on(
+            tx.repo_mut()
+                .check_out(WorkspaceName::DEFAULT.to_owned(), &root),
+        )
+        .context("checking out the root commit")?;
+        let repo = pollster::block_on(tx.commit("commedit: reset primed view"))
+            .context("resetting the primed view")?;
+
+        // Attach a *fresh* working copy at the reset op; `Repo::open`'s reattach
+        // then anchors `@` onto the user's current HEAD, as on a cold open.
         let working_copy = LocalWorkingCopyFactory {}
             .init_working_copy(
                 repo.store().clone(),
@@ -956,8 +976,9 @@ impl Repo {
         // checked-out one when its branch is not in the set (off-worktree).
         let exempt: Vec<&str> = self.edited.refs().collect();
         // Consider only branches jj actually tracks in its view. The import is
-        // *scoped* (`import_some_refs` admits only the editable set), so jj's
-        // export can only ever move a ref it imported; a branch jj never imported
+        // *scoped* (`import_some_refs` admits only the editable set, and a primed
+        // session starts from a reset view, see `load_detached`), so jj's export
+        // can only ever move a ref it imported; a branch jj never imported
         // cannot have been moved by *this* session's export, so it must not be
         // force-restored to our snapshot. That guard is what makes the backstop
         // multi-tenant-safe: the MCP server hosts several sessions over one shared
@@ -1324,11 +1345,12 @@ impl Repo {
     }
 
     /// Refuse a primed import that left an editable bookmark conflicted, so
-    /// [`Self::open_multi`] falls back to a cold open. The cached view carries the
-    /// bookmarks of every branch an earlier session imported; a rewrite there can
+    /// [`Self::open_multi`] falls back to a cold open. A backstop behind the view
+    /// reset in [`Self::load_detached`]: were the cached view to carry the
+    /// bookmarks of branches an earlier session imported, a rewrite there could
     /// move one jj-only (its export fails, as that session doesn't edit it), and
-    /// once git moves the branch too, the import merges both moves into a
-    /// conflicted bookmark that [`Self::ensure_branch_exportable`] would refuse to
+    /// once git moved the branch too, the import would merge both moves into a
+    /// conflicted bookmark that [`Self::ensure_branch_exportable`] refuses to
     /// rewrite for the whole session.
     fn ensure_bookmarks_resolved(repo: &ReadonlyRepo, edited: &EditableSet) -> Result<()> {
         for full in edited.refs() {

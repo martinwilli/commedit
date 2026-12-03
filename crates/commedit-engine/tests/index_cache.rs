@@ -10,6 +10,8 @@ use commedit_engine::history::history;
 use commedit_engine::index_cache::IndexCache;
 use commedit_engine::repo::Repo;
 use common::{git, git_log_subjects, git_log_subjects_of, init_repo};
+use jj_lib::backend::CommitId;
+use jj_lib::op_store::OperationId;
 
 /// Open `dir` with the index cache rooted at `cache_base`, flushing it back at the
 /// end of the closure so the entry is populated for the next open.
@@ -102,12 +104,81 @@ fn a_primed_session_can_rewrite_history() {
     );
 }
 
-/// A cache entry carries the whole jj view of the session that flushed it, so a
-/// branch an earlier session imported lingers as a bookmark. A rewrite below it
-/// moves that stale bookmark jj-only (its export fails, as the branch isn't
-/// editable there), and once git moves the branch out of band, a later primed
-/// import of it merges both sides into a conflicted bookmark that refuses every
-/// rewrite. The open must fall back to a cold one instead.
+/// Whether `op` is in the op history of `repo`'s current operation, i.e. whether
+/// the session continued that op log (primed) rather than starting a fresh one.
+fn op_log_contains(repo: &Repo, op: &OperationId) -> bool {
+    let mut queue = vec![repo.repo.operation().clone()];
+    while let Some(current) = queue.pop() {
+        if current.id() == op {
+            return true;
+        }
+        queue.extend(pollster::block_on(current.parents()).expect("op parents"));
+    }
+    false
+}
+
+/// One cache entry serves every branch of a repo, but only its commit index may
+/// carry over: a primed session starts from a fresh jj view like a cold open,
+/// without the bookmarks, git refs and heads of branches earlier sessions
+/// imported.
+#[test]
+fn a_primed_open_starts_from_a_fresh_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cache = tempfile::tempdir().unwrap();
+    let cache_base = cache.path();
+
+    init_repo(
+        dir,
+        &[("a.txt", "a\n", "first"), ("b.txt", "b\n", "second")],
+    );
+    git(dir, &["checkout", "-q", "-b", "stack"]);
+    std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+    git(dir, &["add", "c.txt"]);
+    git(dir, &["commit", "-q", "-m", "third"]);
+    git(dir, &["checkout", "-q", "main"]);
+    let stack_tip = CommitId::try_from_hex(git(dir, &["rev-parse", "stack"])).unwrap();
+
+    // Session A on `stack` (off-worktree) leaves `stack` in the flushed view.
+    let mut a =
+        Repo::open_branch(dir, IndexCache::At(cache_base), Some("stack")).expect("open stack");
+    let a_op = a.repo.op_id().clone();
+    a.flush_index_cache();
+    drop(a);
+
+    // Session B on `main`, primed from that entry, must see `main` only.
+    let b = Repo::open_with_cache(dir, IndexCache::At(cache_base)).expect("open main");
+    let view = b.repo.view();
+    let bookmarks: Vec<&str> = view.local_bookmarks().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        bookmarks,
+        vec!["main"],
+        "no stale bookmark in the primed view"
+    );
+    let git_refs: Vec<&str> = view.git_refs().keys().map(|n| n.as_str()).collect();
+    assert_eq!(
+        git_refs,
+        vec!["refs/heads/main"],
+        "no stale git ref in the primed view"
+    );
+    assert!(
+        !view.heads().contains(&stack_tip),
+        "the stale branch's tip is no longer a visible head"
+    );
+    assert!(
+        op_log_contains(&b, &a_op),
+        "session B was primed from session A's entry"
+    );
+}
+
+/// The real-world poisoning of a cache entry, end to end. Had a primed session
+/// inherited the bookmark of a branch an earlier session imported, a rewrite
+/// below it would move that stale bookmark jj-only (its export fails, as the
+/// branch isn't editable there), and once git moved the branch out of band, a
+/// later primed import of it would merge both sides into a conflicted bookmark
+/// that refuses every rewrite. The view reset on priming keeps the bookmark out,
+/// and a conflicted primed import falls back to a cold open; either way, the
+/// branch must stay editable.
 #[test]
 fn a_primed_open_falls_back_when_the_import_conflicts() {
     let tmp = tempfile::tempdir().unwrap();
@@ -131,8 +202,8 @@ fn a_primed_open_falls_back_when_the_import_conflicts() {
     a.flush_index_cache();
     drop(a);
 
-    // Session B on `main`, primed: rewording `second` rebases the stale `stack`
-    // bookmark along, jj-only, and the flush persists that view.
+    // Session B on `main`, primed: rewording `second` would rebase a stale
+    // `stack` bookmark along, jj-only, and the flush would persist that view.
     let mut b = Repo::open_with_cache(dir, IndexCache::At(cache_base)).expect("open main");
     let head = b.head_commit_id().expect("head");
     let second = history(&b.repo, &head).expect("history")[0].id.clone();
@@ -146,7 +217,7 @@ fn a_primed_open_falls_back_when_the_import_conflicts() {
     git(dir, &["commit", "-q", "--amend", "-m", "third amended"]);
     git(dir, &["checkout", "-q", "main"]);
 
-    // Session C on `stack`, primed from the poisoned entry: it must still edit.
+    // Session C on `stack`, primed from that entry: it must still edit.
     let mut c =
         Repo::open_branch(dir, IndexCache::At(cache_base), Some("stack")).expect("reopen stack");
     let head = c.head_commit_id().expect("head");

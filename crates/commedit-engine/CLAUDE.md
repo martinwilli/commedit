@@ -28,6 +28,7 @@ The core invariant: plain `git` always sees an ordinary, attached-HEAD repo. Key
 `import_git` serializes full ancestry and is slow on large repos. The cache persists the session's jj `repo/` tree so the next launch primes from it (~35s cold → ~1s warm).
 
 - **Prime-and-flush, never operate-in-place.** Sessions copy the cache into their own `TempDir`; the no-shared-op-log invariant holds. Tests use `IndexCache::Disabled` and never touch `~/.cache`.
+- **Only the index is reused, never the view.** One entry serves every branch, so the cached view holds the bookmarks, `@git` refs and heads of whatever earlier sessions imported. jj would auto-rebase those jj-only on a rewrite (their export fails, as they aren't editable), and a later import of such a branch would come out conflicted. So `load_detached` resets the primed view to the cold-init one (`View::make_root` + the default workspace on the root commit, one op) before the import; the commit-keyed index stays warm. Backstop: a primed import that still leaves an editable bookmark conflicted (`ensure_bookmarks_resolved`) counts as an unusable entry, like a failed load: invalidate + cold open.
 - **Keyed** on SHA-256 of the canonical objects-dir path; all worktrees share one entry.
 - **Concurrency** via shared/exclusive `flock`; flush is skipped when contended (cheap to forgo).
 - Deleting `~/.cache/commedit` is always safe.

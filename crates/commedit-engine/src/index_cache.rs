@@ -16,6 +16,11 @@
 //! import only has to index commits added since — turning the ~30s cold open into a
 //! ~1s incremental one.
 //!
+//! Only the index is reused, not the jj *view*. One entry serves every branch of
+//! the repo, so the cached view holds the bookmarks, git refs and heads of whatever
+//! earlier sessions imported; a primed session resets it to the empty view a cold
+//! open starts from before importing, which leaves the commit-keyed index warm.
+//!
 //! ## Concurrency (prime-and-flush, shared lock)
 //!
 //! A session never operates *in* the cache: at open it **copies** the cached
@@ -44,11 +49,11 @@
 //! flush repopulates in the current format. So the version stamp below is a
 //! fast-path hint; the fallback is the real guarantee.
 //!
-//! The same fallback covers stale *view* state, which loads fine but would break
-//! the session: the entry carries the bookmarks of every branch an earlier session
-//! imported, and one an earlier rewrite moved jj-only conflicts with a later git
-//! move of that branch on import. A primed import that leaves an editable branch's
-//! bookmark conflicted is treated as an unusable entry, too.
+//! The same fallback backs the view reset against stale *view* state, which loads
+//! fine but would break the session: should a primed view still carry a bookmark
+//! an earlier rewrite moved jj-only, a later git move of that branch conflicts
+//! with it on import. A primed import that leaves an editable branch's bookmark
+//! conflicted is treated as an unusable entry, too.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

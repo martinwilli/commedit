@@ -46,26 +46,27 @@ fn column_width(view: &sourceview5::View) -> f64 {
 }
 
 /// The ruler's x in `view`'s widget coordinates. GtkSourceView paints it the
-/// margin position's worth of underscores past the left margin, relative to the
-/// visible area rather than the buffer.
+/// margin position's worth of underscores past the left margin in buffer
+/// coordinates, so it scrolls sideways with the text.
 fn ruler_x(view: &sourceview5::View) -> f64 {
-    let visible = view.visible_rect();
-    let bx =
-        visible.x() + view.left_margin() + underscores_width(view, view.right_margin_position());
+    let bx = view.left_margin() + underscores_width(view, view.right_margin_position());
     let (x, _) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, bx, 0);
     f64::from(x)
 }
 
-/// The column nearest to widget x, clamped to what the view shows so a drag
-/// can't take the ruler out of sight.
+/// The column nearest to widget x, clamped to the columns the view shows so a
+/// drag can't take the ruler out of sight.
 fn column_at(view: &sourceview5::View, x: f64) -> u32 {
     let cw = column_width(view);
     let visible = view.visible_rect();
+    let left = view.left_margin();
     let (bx, _) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, 0);
-    let col = f64::from(bx - visible.x() - view.left_margin()) / cw;
-    let max = (f64::from(visible.width() - view.left_margin()) / cw).floor();
-    col.round()
-        .clamp(f64::from(MIN_COLUMN), max.max(f64::from(MIN_COLUMN))) as u32
+    let col = f64::from(bx - left) / cw;
+    let min = (f64::from(visible.x() - left) / cw)
+        .ceil()
+        .max(f64::from(MIN_COLUMN));
+    let max = (f64::from(visible.x() + visible.width() - left) / cw).floor();
+    col.round().clamp(min, max.max(min)) as u32
 }
 
 /// Whether a press at widget (x, y) takes the ruler: it must be close enough,

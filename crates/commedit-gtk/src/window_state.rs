@@ -3,8 +3,8 @@
 //! (`~/.config/commedit/window.conf`), read with `std::fs` — no serde, no
 //! GSettings schema. We remember the window size, its maximized state, the two
 //! paned divider positions (the commit-list width and the message-pane height),
-//! the text-size level and the message ruler's column, and restore them on the
-//! next launch.
+//! the text-size level and the columns of the message editor's and the diff
+//! view's rulers, and restore them on the next launch.
 //!
 //! We deliberately do **not** store the window *position*. GTK4 removed the
 //! position-setting APIs, and under Wayland a client cannot read or set its own
@@ -35,6 +35,8 @@ pub struct WindowState {
     pub font_pct: u32,
     /// The message editor's ruler column (see `ruler`).
     pub ruler_column: u32,
+    /// The diff view's ruler column, counted past the diff marker (see `ruler`).
+    pub diff_ruler_column: u32,
 }
 
 impl Default for WindowState {
@@ -47,6 +49,7 @@ impl Default for WindowState {
             message_height: 200,
             font_pct: crate::fontsize::DEFAULT_PCT,
             ruler_column: crate::ruler::MESSAGE_COLUMN,
+            diff_ruler_column: crate::ruler::DIFF_COLUMN,
         }
     }
 }
@@ -106,6 +109,12 @@ impl WindowState {
                         s.ruler_column = v;
                     }
                 }
+                // The diff ruler sits one column further right, past the marker.
+                "diff_ruler_column" => {
+                    if let Ok(v @ 1..=999) = value.parse::<u32>() {
+                        s.diff_ruler_column = v;
+                    }
+                }
                 _ => {}
             }
         }
@@ -116,7 +125,7 @@ impl WindowState {
     fn to_text(&self) -> String {
         format!(
             "width={}\nheight={}\nmaximized={}\nlist_width={}\nmessage_height={}\nfont_pct={}\n\
-             ruler_column={}\n",
+             ruler_column={}\ndiff_ruler_column={}\n",
             self.width,
             self.height,
             self.maximized,
@@ -124,6 +133,7 @@ impl WindowState {
             self.message_height,
             self.font_pct,
             self.ruler_column,
+            self.diff_ruler_column,
         )
     }
 }
@@ -152,6 +162,7 @@ mod tests {
             message_height: 89,
             font_pct: 150,
             ruler_column: 80,
+            diff_ruler_column: 100,
         };
         let back = WindowState::from_text(&s.to_text());
         assert_eq!(back.width, 1234);
@@ -161,6 +172,7 @@ mod tests {
         assert_eq!(back.message_height, 89);
         assert_eq!(back.font_pct, 150);
         assert_eq!(back.ruler_column, 80);
+        assert_eq!(back.diff_ruler_column, 100);
     }
 
     #[test]
@@ -175,6 +187,7 @@ mod tests {
         assert_eq!(s.maximized, d.maximized);
         assert_eq!(s.font_pct, d.font_pct);
         assert_eq!(s.ruler_column, d.ruler_column);
+        assert_eq!(s.diff_ruler_column, d.diff_ruler_column);
     }
 
     #[test]
@@ -202,6 +215,25 @@ mod tests {
         assert_eq!(
             WindowState::from_text("ruler_column=1000\n").ruler_column,
             1000
+        );
+    }
+
+    #[test]
+    fn diff_ruler_column_past_the_marker_stays_in_sourceviews_range() {
+        let d = WindowState::default();
+        for text in [
+            "diff_ruler_column=0\n",
+            "diff_ruler_column=1000\n",
+            "diff_ruler_column=-1\n",
+        ] {
+            assert_eq!(
+                WindowState::from_text(text).diff_ruler_column,
+                d.diff_ruler_column
+            );
+        }
+        assert_eq!(
+            WindowState::from_text("diff_ruler_column=999\n").diff_ruler_column,
+            999
         );
     }
 

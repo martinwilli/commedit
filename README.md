@@ -224,8 +224,10 @@ an interactive-rebase session.
   conventional 72 columns, so an overlong body line stands out while you type. Drag
   it to the column your project wraps at (a bubble shows the count as you go), or
   double-click it to put it back at 72. It only grabs where no text reaches it, so a
-  click into a long line still places the caret. The column is remembered for the
-  next launch.
+  click into a long line still places the caret. The diff view has one too, at 80
+  columns by default and counted past the `+`/`-`/space marker each diff line
+  starts with, so it measures the code itself. Both columns are remembered, each
+  on its own, for the next launch.
 
 ## Keyboard shortcuts
 

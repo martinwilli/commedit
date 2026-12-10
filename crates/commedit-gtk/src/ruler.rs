@@ -24,6 +24,10 @@ use sourceview5::prelude::ViewExt;
 /// a double click resets its ruler to.
 pub(crate) const MESSAGE_COLUMN: u32 = 72;
 
+/// A common wrap column for code: the diff view's default, and what a double
+/// click resets its ruler to.
+pub(crate) const DIFF_COLUMN: u32 = 80;
+
 /// The highest margin position GtkSourceView accepts (the lowest is 1).
 const MAX_POSITION: u32 = 1000;
 
@@ -116,6 +120,14 @@ impl Ruler {
         if position != self.view.right_margin_position() {
             self.view.set_right_margin_position(position);
         }
+    }
+
+    /// Count columns from `offset` columns into the line from now on, keeping
+    /// the ruler at the column it sits at.
+    pub(crate) fn set_offset(&self, offset: u32) {
+        let column = self.column();
+        self.offset.set(offset);
+        self.set_column(column);
     }
 }
 

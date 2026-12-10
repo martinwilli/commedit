@@ -412,7 +412,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
              .blame-strip { min-width: 14px; padding: 0; color: #6e7781; \
              border-right: 1px solid alpha(@theme_fg_color, 0.12); } \
              .blame-strip:hover { background-color: alpha(@theme_fg_color, 0.08); } \
-             textview.commit-message > text { background-color: transparent; } \
+             textview.ruled > text { background-color: transparent; } \
              label.ruler-hint { padding: 2px 6px; border-radius: 6px; }",
         );
         gtk::style_context_add_provider_for_display(
@@ -508,9 +508,9 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // A ruler at the body wrap column, draggable from git's conventional one to
     // another (see `ruler`) and restored with the window state below.
     // GtkSourceView paints it beneath the text node, whose opaque style-scheme
-    // background would hide it; the "commit-message" class clears that (see the
-    // CSS above), leaving the identical textview background to show through.
-    message_view.add_css_class("commit-message");
+    // background would hide it; the "ruled" class clears that (see the CSS
+    // above), leaving the identical textview background to show through.
+    message_view.add_css_class("ruled");
     message_view.set_show_right_margin(true);
     // Interactive spell checking (red squiggles + right-click suggestions) on
     // the message editor, via libspelling — it adapts to the GtkSourceBuffer.
@@ -586,6 +586,12 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     file_view.set_monospace(true);
     file_view.set_left_margin(8);
     file_view.set_top_margin(8);
+    // A ruler at a code wrap column, draggable like the message editor's (see
+    // `ruler`, attached with the scroll below) and restored with the window
+    // state. The "ruled" class clears the text node's background as there, and
+    // the diff tags tint their lines translucently, so it shows on every line.
+    file_view.add_css_class("ruled");
+    file_view.set_show_right_margin(true);
     // Draw whitespace so indentation (tab vs. space) and trailing whitespace are
     // visible. `ALL` locations is what surfaces leading indentation; the matrix
     // must be enabled for the per-location/type selection to apply. Newlines are
@@ -799,7 +805,8 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     blame_strip.set_margin_start(12);
     let editor_row = GtkBox::new(Orientation::Horizontal, 0);
     editor_row.append(&blame_strip);
-    editor_row.append(&file_scroll);
+    let (diff_ruler, diff_overlay) = ruler::attach(&file_view, &file_scroll, ruler::DIFF_COLUMN);
+    editor_row.append(&diff_overlay);
     let files_box = GtkBox::new(Orientation::Vertical, 0);
     file_dropdown.set_margin_start(8);
     // The vertical Paned overlays its ~9px resize handle on top of the bottom
@@ -899,6 +906,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // on a fresh install. Saved on close-request below.
     let win_state = window_state::WindowState::load();
     message_ruler.set_column(win_state.ruler_column);
+    diff_ruler.set_column(win_state.diff_ruler_column);
 
     // The file pane carries the Save action bar at its bottom. A Paned lets
     // either child be shrunk below its minimum by default, so dragging this
@@ -1239,9 +1247,13 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let editing = editing.clone();
         let highlight = highlight.clone();
         let diff_read_only = diff_read_only.clone();
+        let diff_ruler = diff_ruler.clone();
         Rc::new(
             move |text: String, _all_hunks, files: Vec<CombinedFile>, splice: bool| {
                 editing.set(true);
+                // Each line opens with its unified-diff marker, so the code (and
+                // the ruler's count) starts one column in.
+                diff_ruler.set_offset(1);
                 // Update the placement *before* the text lands: `set_text`/`splice`
                 // fires `connect_changed`, which rebuilds the gutter cue cells from
                 // `combined_files`, so it must already match the text about to show.
@@ -2056,6 +2068,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let file_view = file_view.clone();
         let editing = editing.clone();
         let highlight = highlight.clone();
+        let diff_ruler = diff_ruler.clone();
         Rc::new(move |splice: bool| {
             let cue = CONFLICT_ELISION_LINE;
             let mut out: Vec<String> = Vec::new();
@@ -2082,6 +2095,8 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             // conflict snippets verbatim.
             let text = out.join("\n");
             editing.set(true);
+            // File text verbatim, no marker column: count from the line start.
+            diff_ruler.set_offset(0);
             if splice {
                 splice_buffer_text(&file_buffer, &text);
             } else {
@@ -4674,13 +4689,14 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // Remember the window geometry across sessions: on close, persist the size
     // (`default_size` reports the un-maximized size to restore to), the maximized
     // state, the two divider positions (commit-list width, message-pane height),
-    // the text-size level and the ruler column. Position is deliberately not
-    // stored — GTK4/Wayland can't restore it.
+    // the text-size level and the two ruler columns. Position is deliberately
+    // not stored — GTK4/Wayland can't restore it.
     {
         let paned = paned.clone();
         let right_paned = right_paned.clone();
         let font_dropdown = font_dropdown.clone();
         let message_ruler = message_ruler.clone();
+        let diff_ruler = diff_ruler.clone();
         let repo = repo.clone();
         window.connect_close_request(move |window| {
             let (width, height) = window.default_size();
@@ -4692,6 +4708,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 message_height: right_paned.position(),
                 font_pct: fontsize::level_at(font_dropdown.selected()),
                 ruler_column: message_ruler.column(),
+                diff_ruler_column: diff_ruler.column(),
             }
             .save();
             // Persist the session's jj index to the cache so the next launch primes

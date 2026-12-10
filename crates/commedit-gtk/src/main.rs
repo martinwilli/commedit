@@ -797,24 +797,13 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             refresh_blame_column();
         }
     });
-    // The horizontal Paned's ~9px resize handle overlaps the left edge of this
-    // pane; its drag gesture (capture phase on the Paned ancestor) claims presses
-    // over that band before they reach the strip. Inset the strip — now the
-    // leftmost interactive element — clear of the handle band; the editor scroll
-    // follows it, so it no longer needs its own inset.
-    blame_strip.set_margin_start(12);
     let editor_row = GtkBox::new(Orientation::Horizontal, 0);
     editor_row.append(&blame_strip);
     let (diff_ruler, diff_overlay) = ruler::attach(&file_view, &file_scroll, ruler::DIFF_COLUMN);
     editor_row.append(&diff_overlay);
     let files_box = GtkBox::new(Orientation::Vertical, 0);
     file_dropdown.set_margin_start(8);
-    // The vertical Paned overlays its ~9px resize handle on top of the bottom
-    // pane's top edge, and the handle's drag gesture (capture phase, on the Paned
-    // ancestor) claims presses over that band before they reach this dropdown's
-    // toggle button. Flush against the handle, the dropdown's top was swallowed —
-    // clicks there never opened it. Push the dropdown clear of the handle band.
-    file_dropdown.set_margin_top(14);
+    file_dropdown.set_margin_top(8);
     file_dropdown.set_margin_end(8);
     file_dropdown.set_margin_bottom(4);
     // Transient feedback line for blocked edits and save errors. It lives at the
@@ -915,12 +904,20 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // partly or wholly off-screen and unclickable. Pin the end child to its
     // minimum so the action bar always stays visible; the message pane (the
     // start child, still shrinkable) absorbs the slack instead.
+    //
+    // Both Paneds take wide handles. A thin one is a 1px line whose grab area
+    // the theme pads 8px over the end child, and GTK widens it by another 6px
+    // on either side; its capture-phase drag gesture then swallows presses on
+    // whatever sits along that edge (the message editor's first column, the
+    // file dropdown's top). A wide handle takes layout space of its own and
+    // grabs only there.
     let right_paned = Paned::builder()
         .orientation(Orientation::Vertical)
         .start_child(&message_box)
         .end_child(&files_box)
         .position(win_state.message_height)
         .shrink_end_child(false)
+        .wide_handle(true)
         .build();
 
     let paned = Paned::builder()
@@ -928,6 +925,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         .start_child(&history_box)
         .end_child(&right_paned)
         .position(win_state.list_width)
+        .wide_handle(true)
         .build();
 
     // --- Compare view (full-window, read-only session diff) ---

@@ -6,6 +6,7 @@
 use commedit_engine::diff::{
     classify_conflict_lines, parse_diff_lines, ConflictLineKind, DiffLineKind,
 };
+use gtk::gdk::RGBA;
 use gtk::prelude::*;
 use gtk::TextTag;
 use syntect::easy::HighlightLines;
@@ -26,9 +27,36 @@ use crate::state::{CONFLICT_ELISION_LINE, CONFLICT_STRUCTURAL_NOTICE};
 /// tokenizer limit bail out. Well above any hand-written source line.
 const MAX_HIGHLIGHT_LINE_LEN: usize = 10_000;
 
+/// The most transparent color that shows as `hex` (`#rrggbb`) over white. Its
+/// alpha is just what the darkest channel needs at zero intensity; the other
+/// channels follow from that.
+fn tint(hex: &str) -> RGBA {
+    let c = RGBA::parse(hex).expect("valid colour");
+    let alpha = 1.0 - c.red().min(c.green()).min(c.blue());
+    // Over white, a channel v at alpha shows as alpha * v + 1 - alpha.
+    let channel = |t: f32| {
+        if alpha > 0.0 {
+            1.0 - (1.0 - t) / alpha
+        } else {
+            t
+        }
+    };
+    RGBA::new(
+        channel(c.red()),
+        channel(c.green()),
+        channel(c.blue()),
+        alpha,
+    )
+}
+
 /// Create the static, named tags used for diff line backgrounds and intra-line
 /// emphasis (idempotent). Per-syntax foreground tags are created lazily in
 /// [`fg_tag`]. Colors follow GitHub's light diff palette.
+///
+/// The line (paragraph) backgrounds are [`tint`]s rather than opaque: they look
+/// the same on the light background, but GtkSourceView paints its right margin
+/// beneath the text, and an opaque line would hide it. The character
+/// backgrounds sit on top of a line tint and stay opaque to keep their color.
 pub(crate) fn install_diff_tags(buffer: &sourceview5::Buffer) {
     let table = buffer.tag_table();
     let add = |name: &str, build: &dyn Fn(&TextTag)| {
@@ -38,10 +66,14 @@ pub(crate) fn install_diff_tags(buffer: &sourceview5::Buffer) {
             table.add(&tag);
         }
     };
-    add("add-line", &|t| t.set_paragraph_background(Some("#e6ffec")));
-    add("del-line", &|t| t.set_paragraph_background(Some("#ffebe9")));
+    add("add-line", &|t| {
+        t.set_paragraph_background_rgba(Some(&tint("#e6ffec")))
+    });
+    add("del-line", &|t| {
+        t.set_paragraph_background_rgba(Some(&tint("#ffebe9")))
+    });
     add("hunk", &|t| {
-        t.set_paragraph_background(Some("#ddf4ff"));
+        t.set_paragraph_background_rgba(Some(&tint("#ddf4ff")));
         t.set_foreground(Some("#0550ae"));
     });
     add("meta", &|t| t.set_foreground(Some("#6e7781")));
@@ -54,25 +86,26 @@ pub(crate) fn install_diff_tags(buffer: &sourceview5::Buffer) {
     add("trailing-ws", &|t| t.set_background(Some("#ff6b6b")));
     // Conflict-resolution pane: "our" side, "their" side, and the marker lines.
     add("ours-line", &|t| {
-        t.set_paragraph_background(Some("#e6ffec"))
+        t.set_paragraph_background_rgba(Some(&tint("#e6ffec")))
     });
     add("theirs-line", &|t| {
-        t.set_paragraph_background(Some("#ddf4ff"))
+        t.set_paragraph_background_rgba(Some(&tint("#ddf4ff")))
     });
     add("base-line", &|t| {
-        t.set_paragraph_background(Some("#fff8c5"))
+        t.set_paragraph_background_rgba(Some(&tint("#fff8c5")))
     });
     add("conflict-marker", &|t| {
-        t.set_paragraph_background(Some("#ffd7d5"));
+        t.set_paragraph_background_rgba(Some(&tint("#ffd7d5")));
         t.set_foreground(Some("#cf222e"));
         t.set_weight(700);
     });
     // Transient hover highlight on a `@@` header line when the pointer sits over
     // it, cueing that the line is a drag handle for relocating the hunk. A deeper
     // blue than the resting "hunk" background; added last so its paragraph
-    // background outranks "hunk" (GTK tag priority follows insertion order).
+    // background outranks "hunk" (GTK tag priority follows insertion order),
+    // replacing that tint rather than stacking on it.
     add("hunk-hover", &|t| {
-        t.set_paragraph_background(Some("#b6e3ff"))
+        t.set_paragraph_background_rgba(Some(&tint("#b6e3ff")))
     });
 }
 
@@ -457,5 +490,42 @@ fn apply_cols(buffer: &sourceview5::Buffer, li: i32, cs: i32, ce: i32, tag: &Tex
         buffer.iter_at_line_offset(li, ce),
     ) {
         buffer.apply_tag(tag, &s, &e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 8-bit value a channel lands on.
+    fn byte(v: f32) -> u8 {
+        (v * 255.0).round() as u8
+    }
+
+    #[test]
+    fn tint_shows_as_its_color_over_white() {
+        // The palette's line backgrounds.
+        for hex in [
+            "#e6ffec", "#ffebe9", "#ddf4ff", "#fff8c5", "#ffd7d5", "#b6e3ff",
+        ] {
+            let want = RGBA::parse(hex).unwrap();
+            let tint = tint(hex);
+            let a = tint.alpha();
+            assert!(a > 0.0 && a < 1.0, "{hex} has alpha {a}");
+            let over_white = |v: f32| a * v + 1.0 - a;
+            for (got, want) in [
+                (tint.red(), want.red()),
+                (tint.green(), want.green()),
+                (tint.blue(), want.blue()),
+            ] {
+                assert!((0.0..=1.0).contains(&got), "{hex} has channel {got}");
+                assert_eq!(byte(over_white(got)), byte(want), "{hex}");
+            }
+        }
+    }
+
+    #[test]
+    fn white_tints_to_transparent() {
+        assert_eq!(tint("#ffffff").alpha(), 0.0);
     }
 }

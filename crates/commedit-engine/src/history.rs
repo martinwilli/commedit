@@ -175,10 +175,12 @@ fn collect_ancestors(
 ) -> Result<(Vec<CommitInfo>, bool)> {
     let symbol_resolver =
         SymbolResolver::new(repo, &([] as [&Box<dyn SymbolResolverExtension>; 0]));
-    let expression = RevsetExpression::commits(heads.to_vec())
-        .ancestors()
-        .resolve_user_expression(repo, &symbol_resolver)
-        .context("resolving history revset")?;
+    let expression = pollster::block_on(
+        RevsetExpression::commits(heads.to_vec())
+            .ancestors()
+            .resolve_user_expression(repo, &symbol_resolver),
+    )
+    .context("resolving history revset")?;
     let revset = expression.evaluate().context("evaluating history revset")?;
 
     let store = repo.store();
@@ -285,10 +287,12 @@ pub fn history_range(
 ) -> Result<Vec<CommitInfo>> {
     let symbol_resolver =
         SymbolResolver::new(repo, &([] as [&Box<dyn SymbolResolverExtension>; 0]));
-    let expression = RevsetExpression::commits(vec![base.clone()])
-        .range(&RevsetExpression::commits(vec![head.clone()]))
-        .resolve_user_expression(repo, &symbol_resolver)
-        .context("resolving rewritten-range revset")?;
+    let expression = pollster::block_on(
+        RevsetExpression::commits(vec![base.clone()])
+            .range(&RevsetExpression::commits(vec![head.clone()]))
+            .resolve_user_expression(repo, &symbol_resolver),
+    )
+    .context("resolving rewritten-range revset")?;
     let revset = expression
         .evaluate()
         .context("evaluating rewritten-range revset")?;

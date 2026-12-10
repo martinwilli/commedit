@@ -556,7 +556,7 @@ impl Repo {
                 // conflict (or any kind) by deleting the file.
                 FileResolution::Delete => Merge::absent(),
                 FileResolution::Content { text, marker_len } => {
-                    let Some(file_ids) = value.to_file_merge() else {
+                    let Some(file_ids) = value.to_file_id_merge() else {
                         continue; // structural conflict — not text-resolvable, leave it
                     };
                     let exec = value
@@ -585,7 +585,7 @@ impl Repo {
                     })
                 }
                 FileResolution::Patch { edits } => {
-                    let Some(file_ids) = value.to_file_merge() else {
+                    let Some(file_ids) = value.to_file_id_merge() else {
                         continue; // structural conflict — not text-resolvable, leave it
                     };
                     let exec = value
@@ -651,12 +651,14 @@ impl Repo {
         let new_tree = block_on(builder.write_tree()).context("writing resolved tree")?;
 
         let mut tx = self.repo.start_transaction();
-        block_on(
+        block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_tree(new_tree)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing resolved commit")?;
         block_on(tx.repo_mut().rebase_descendants()).context("rebasing descendants")?;
         self.repo =
@@ -1093,7 +1095,7 @@ impl Repo {
             let value = value.context("reading conflict entry")?;
             files.push(ConflictedPath {
                 path,
-                resolvable: value.to_file_merge().is_some(),
+                resolvable: value.to_file_id_merge().is_some(),
             });
         }
         Ok(Some(ConflictedCommit {
@@ -1368,12 +1370,14 @@ impl Repo {
                 match crate::gitmerge::git_merge_tree(&root, &base, &ours, orig.id()) {
                     GitMerge::Clean(tree_id) => {
                         let mut tx = self.repo.start_transaction();
-                        block_on(
+                        block_on(async {
                             tx.repo_mut()
                                 .rewrite_commit(&current)
+                                .await
                                 .set_tree(MergedTree::resolved(store.clone(), tree_id))
-                                .write(),
-                        )
+                                .write()
+                                .await
+                        })
                         .context("writing a re-merged commit")?;
                         block_on(tx.repo_mut().rebase_descendants())
                             .context("rebasing onto a re-merged commit")?;
@@ -1624,25 +1628,29 @@ impl Repo {
                 let tree = chain.trees[i]
                     .clone()
                     .expect("tree computed for the conflicted range");
-                let new_commit = block_on(
+                let new_commit = block_on(async {
                     tx.repo_mut()
                         .rewrite_commit(&chain.chain[i])
+                        .await
                         .set_parents(vec![parent_id.clone()])
                         .set_tree(tree)
-                        .write(),
-                )
+                        .write()
+                        .await
+                })
                 .context("rewriting a reconstructed commit")?;
                 parent_id = new_commit.id().clone();
                 new_tip = new_commit.id().clone();
             }
             if let Some((wc_commit, wc_tree)) = wc {
-                block_on(
+                block_on(async {
                     tx.repo_mut()
                         .rewrite_commit(wc_commit)
+                        .await
                         .set_parents(vec![new_tip.clone()])
                         .set_tree(wc_tree.clone())
-                        .write(),
-                )
+                        .write()
+                        .await
+                })
                 .context("re-parenting the working copy")?;
             }
             self.set_branch_bookmark(tx.repo_mut(), branch, new_tip);

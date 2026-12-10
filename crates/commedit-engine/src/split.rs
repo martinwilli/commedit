@@ -105,12 +105,14 @@ impl Repo {
         let mut tx = self.repo.start_transaction();
         // C': the current commit, rewritten to the edited diff. Keeps its change
         // id, message and author.
-        let edited = pollster::block_on(
+        let edited = pollster::block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_tree(edited_tree)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing edited commit")?;
         // N: a new commit holding the original tree, inserted as C''s child.
         let split = pollster::block_on(
@@ -215,12 +217,14 @@ impl Repo {
 
         let mut tx = self.repo.start_transaction();
         // E': the entry, rewritten to the edited diff (keeps its change id).
-        let edited = pollster::block_on(
+        let edited = pollster::block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_tree(edited_tree)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing edited entry")?;
         // N: a new commit holding the original tree, inserted as E''s child. It
         // restores the exact tree the leaf (and any deeper entries) were built

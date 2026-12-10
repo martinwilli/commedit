@@ -69,12 +69,14 @@ impl Repo {
         let desc = self.op_desc_for("Edit message of", target);
 
         let mut tx = self.repo.start_transaction();
-        pollster::block_on(
+        pollster::block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_description(cleanup_message(message))
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing rewritten commit")?;
         pollster::block_on(tx.repo_mut().rebase_descendants()).context("rebasing descendants")?;
 
@@ -125,13 +127,15 @@ impl Repo {
         let desc = self.op_desc_for("Edit identity of", target);
 
         let mut tx = self.repo.start_transaction();
-        pollster::block_on(
+        pollster::block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_author(author)
                 .set_committer(committer)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing rewritten commit")?;
         pollster::block_on(tx.repo_mut().rebase_descendants()).context("rebasing descendants")?;
 
@@ -260,9 +264,7 @@ impl Repo {
             // Re-point onto rewritten ancestors (a no-op when none moved), so an
             // edited child follows its edited parent instead of orphaning.
             let new_parents = tx.repo().new_parents(p.commit.parent_ids());
-            let mut builder = tx
-                .repo_mut()
-                .rewrite_commit(&p.commit)
+            let mut builder = pollster::block_on(tx.repo_mut().rewrite_commit(&p.commit))
                 .set_parents(new_parents);
             if let Some(message) = &p.message {
                 builder = builder.set_description(cleanup_message(message));

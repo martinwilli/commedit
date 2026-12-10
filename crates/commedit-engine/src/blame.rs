@@ -147,12 +147,14 @@ impl Repo {
         // per file to commits that touched the path.
         let symbol_resolver =
             SymbolResolver::new(&*self.repo, &([] as [&Box<dyn SymbolResolverExtension>; 0]));
-        let domain = RevsetExpression::commits(vec![start_id.clone()])
-            .ancestors()
-            .resolve_user_expression(&*self.repo, &symbol_resolver)
-            .context("resolving blame domain")?
-            .into_inner()
-            .0;
+        let domain = pollster::block_on(
+            RevsetExpression::commits(vec![start_id.clone()])
+                .ancestors()
+                .resolve_user_expression(&*self.repo, &symbol_resolver),
+        )
+        .context("resolving blame domain")?
+        .into_inner()
+        .0;
 
         Ok(Some((start_id, domain, changes)))
     }

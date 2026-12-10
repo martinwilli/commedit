@@ -203,12 +203,14 @@ impl Repo {
         let destinations = {
             let symbol_resolver =
                 SymbolResolver::new(&*self.repo, &([] as [&Box<dyn SymbolResolverExtension>; 0]));
-            RevsetExpression::commits(vec![head_id])
-                .ancestors()
-                .resolve_user_expression(&*self.repo, &symbol_resolver)
-                .context("resolving the absorb domain")?
-                .into_inner()
-                .0
+            block_on(
+                RevsetExpression::commits(vec![head_id])
+                    .ancestors()
+                    .resolve_user_expression(&*self.repo, &symbol_resolver),
+            )
+            .context("resolving the absorb domain")?
+            .into_inner()
+            .0
         };
 
         let selected = block_on(split_hunks_to_trees(

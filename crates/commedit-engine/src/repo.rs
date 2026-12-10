@@ -14,7 +14,7 @@ use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::default_backend_factories::{
     default_index_store_initializer, default_op_heads_store_initializer,
     default_op_store_initializer, default_submodule_store_initializer,
-    default_workspace_store_initializer,
+    default_workspace_store_initializer, git_backend_settings,
 };
 use jj_lib::git::{self, GitImportOptions, GitRefKind, REMOTE_NAME_FOR_LOCAL_GIT_REPO};
 use jj_lib::git_backend::GitBackend;
@@ -26,6 +26,7 @@ use jj_lib::ref_name::{RefNameBuf, RemoteRefSymbol, WorkspaceName, WorkspaceName
 use jj_lib::repo::{MutableRepo, ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::StoreInitializers;
 use jj_lib::working_copy::WorkingCopyFactory;
 use jj_lib::workspace::Workspace;
 use tempfile::TempDir;
@@ -497,35 +498,36 @@ impl Repo {
             // `state_dir` and that session re-creates `git/` at the same
             // relative spot (see [`Self::load_detached`]), so `git_target` still
             // resolves. jj joins it onto `store_path` and canonicalizes.
-            let git_settings = settings
-                .git_backend_settings()
-                .map_err(BackendInitError::new)?;
+            let git_settings = git_backend_settings(settings).map_err(BackendInitError::new)?;
             let backend =
                 GitBackend::init_external(&git_settings, store_path, Path::new(RELATIVE_GIT_DIR))?;
             Ok(Box::new(backend))
         };
 
-        let repo = pollster::block_on(ReadonlyRepo::init(
+        let initializers = StoreInitializers {
+            backend: &backend_initializer,
+            workspace_store: default_workspace_store_initializer(),
+            op_store: default_op_store_initializer(),
+            op_heads_store: default_op_heads_store_initializer(),
+            index_store: default_index_store_initializer(),
+            submodule_store: default_submodule_store_initializer(),
+        };
+        let repo = pollster::block_on(initializers.init_repo(
             settings,
             &repo_dir,
-            &backend_initializer,
             signer_from_settings(settings)?,
-            default_workspace_store_initializer(),
-            default_op_store_initializer(),
-            default_op_heads_store_initializer(),
-            default_index_store_initializer(),
-            default_submodule_store_initializer(),
         ))
         .context("initializing the jj repo")?;
 
         // Check out the root commit, then attach a working copy whose checkout
         // target is the user's worktree but whose state lives in `state_dir`.
         // (`Repo::open` reattaches @ onto the imported git HEAD afterwards.)
+        let root = pollster::block_on(repo.store().root_commit());
         let mut tx = repo.start_transaction();
-        pollster::block_on(tx.repo_mut().check_out(
-            WorkspaceName::DEFAULT.to_owned(),
-            &repo.store().root_commit(),
-        ))
+        pollster::block_on(
+            tx.repo_mut()
+                .check_out(WorkspaceName::DEFAULT.to_owned(), &root),
+        )
         .context("checking out the root commit")?;
         let repo = pollster::block_on(tx.commit("add workspace"))
             .context("committing the initial workspace")?;
@@ -581,7 +583,6 @@ impl Repo {
         edited: &EditableSet,
     ) -> Result<(Workspace, Arc<ReadonlyRepo>)> {
         use jj_lib::default_backend_factories::default_backend_factories;
-        use jj_lib::repo::RepoLoader;
 
         let repo_dir = state_dir.join("repo"); // primed by the caller
         let wc_state = state_dir.join("working_copy");
@@ -598,9 +599,9 @@ impl Repo {
         )
         .context("setting up the session git dir")?;
 
-        let loader =
-            RepoLoader::init_from_file_system(settings, &repo_dir, &default_backend_factories())
-                .context("loading the primed jj repo")?;
+        let loader = default_backend_factories()
+            .load_repo(settings, &repo_dir)
+            .context("loading the primed jj repo")?;
         let repo = pollster::block_on(loader.load_at_head(None))
             .context("loading the primed jj repo at head")?;
 
@@ -613,7 +614,7 @@ impl Repo {
         // open. The index is commit-keyed and only grows, so this view-only op
         // leaves it warm: the import still indexes just the commits new since.
         let mut tx = repo.start_transaction();
-        let root = repo.store().root_commit();
+        let root = pollster::block_on(repo.store().root_commit());
         tx.repo_mut()
             .set_view(jj_lib::op_store::View::make_root(root.id().clone()));
         pollster::block_on(

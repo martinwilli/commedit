@@ -228,8 +228,15 @@ impl Repo {
             // its commit id on every snapshot.
             if wc.tree().tree_ids_and_labels() != new_tree.tree_ids_and_labels() {
                 let mut tx = self.repo.start_transaction();
-                block_on(tx.repo_mut().rewrite_commit(&wc).set_tree(new_tree).write())
-                    .context("recording the working-copy snapshot")?;
+                block_on(async {
+                    tx.repo_mut()
+                        .rewrite_commit(&wc)
+                        .await
+                        .set_tree(new_tree)
+                        .write()
+                        .await
+                })
+                .context("recording the working-copy snapshot")?;
                 block_on(tx.repo_mut().rebase_descendants()).context("rebasing after snapshot")?;
                 self.repo = block_on(tx.commit("commedit: snapshot working copy"))
                     .context("committing the working-copy snapshot")?;
@@ -351,8 +358,15 @@ impl Repo {
                 .context("loading the worktree working-copy commit")?;
             if wc.tree().tree_ids_and_labels() != new_tree.tree_ids_and_labels() {
                 let mut tx = self.repo.start_transaction();
-                block_on(tx.repo_mut().rewrite_commit(&wc).set_tree(new_tree).write())
-                    .context("recording the worktree working-copy snapshot")?;
+                block_on(async {
+                    tx.repo_mut()
+                        .rewrite_commit(&wc)
+                        .await
+                        .set_tree(new_tree)
+                        .write()
+                        .await
+                })
+                .context("recording the worktree working-copy snapshot")?;
                 block_on(tx.repo_mut().rebase_descendants())
                     .context("rebasing after worktree snapshot")?;
                 self.repo = block_on(tx.commit("commedit: snapshot worktree working copy"))
@@ -598,12 +612,14 @@ impl Repo {
         let new_tree = block_on(builder.write_tree()).context("writing tree")?;
 
         let mut tx = self.repo.start_transaction();
-        block_on(
+        block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_tree(new_tree)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("rewriting the working-copy commit")?;
         block_on(tx.repo_mut().rebase_descendants()).context("rebasing after edit")?;
         self.repo = block_on(tx.commit("commedit: edit working copy"))

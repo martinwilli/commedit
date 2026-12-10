@@ -155,12 +155,14 @@ impl Repo {
         let desc = self.op_desc_for("Edit files of", target);
 
         let mut tx = self.repo.start_transaction();
-        pollster::block_on(
+        pollster::block_on(async {
             tx.repo_mut()
                 .rewrite_commit(&commit)
+                .await
                 .set_tree(new_tree)
-                .write(),
-        )
+                .write()
+                .await
+        })
         .context("writing rewritten commit")?;
         pollster::block_on(tx.repo_mut().rebase_descendants()).context("rebasing descendants")?;
 

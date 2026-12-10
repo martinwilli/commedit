@@ -560,7 +560,9 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         .build();
     let message_box = GtkBox::new(Orientation::Vertical, 0);
     message_box.append(&identity_grid);
-    message_box.append(&ruler::attach(&message_view, &message_scroll));
+    let (message_ruler, message_overlay) =
+        ruler::attach(&message_view, &message_scroll, ruler::MESSAGE_COLUMN);
+    message_box.append(&message_overlay);
 
     // The original identity of the selected commit, to detect edits on save.
     let original_identity: Rc<RefCell<Option<Identity>>> = Rc::new(RefCell::new(None));
@@ -896,7 +898,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // state + the two divider positions), falling back to the built-in defaults
     // on a fresh install. Saved on close-request below.
     let win_state = window_state::WindowState::load();
-    message_view.set_right_margin_position(win_state.ruler_column);
+    message_ruler.set_column(win_state.ruler_column);
 
     // The file pane carries the Save action bar at its bottom. A Paned lets
     // either child be shrunk below its minimum by default, so dragging this
@@ -4678,7 +4680,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let paned = paned.clone();
         let right_paned = right_paned.clone();
         let font_dropdown = font_dropdown.clone();
-        let message_view = message_view.clone();
+        let message_ruler = message_ruler.clone();
         let repo = repo.clone();
         window.connect_close_request(move |window| {
             let (width, height) = window.default_size();
@@ -4689,7 +4691,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 list_width: paned.position(),
                 message_height: right_paned.position(),
                 font_pct: fontsize::level_at(font_dropdown.selected()),
-                ruler_column: message_view.right_margin_position(),
+                ruler_column: message_ruler.column(),
             }
             .save();
             // Persist the session's jj index to the cache so the next launch primes

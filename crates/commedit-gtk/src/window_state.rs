@@ -46,7 +46,7 @@ impl Default for WindowState {
             list_width: 480,
             message_height: 200,
             font_pct: crate::fontsize::DEFAULT_PCT,
-            ruler_column: crate::ruler::DEFAULT_COLUMN,
+            ruler_column: crate::ruler::MESSAGE_COLUMN,
         }
     }
 }

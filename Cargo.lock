@@ -262,7 +262,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commedit-engine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "commedit-gtk"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "commedit-engine",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "commedit-mcp"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "commedit-engine",

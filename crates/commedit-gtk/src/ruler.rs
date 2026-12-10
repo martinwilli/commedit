@@ -14,7 +14,7 @@
 //! after a prefix of their own (a unified diff's marker), and everything it
 //! shows speaks in those. GTK-only; there is no MCP/engine counterpart.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -250,20 +250,43 @@ pub(crate) fn attach(
     });
     view.add_controller(drag);
 
+    // The cursor the resizer replaced, put back once the pointer moves off the
+    // ruler. Off it, GtkTextView or another controller of the view chooses the
+    // cursor, so it is only taken note of here.
+    let replaced: Rc<RefCell<Option<gtk::gdk::Cursor>>> = Rc::new(RefCell::new(None));
     let motion = gtk::EventControllerMotion::new();
     motion.connect_motion({
-        let (view, held) = (view.clone(), held.clone());
+        let (view, held, replaced) = (view.clone(), held.clone(), replaced.clone());
         move |_, x, y| {
-            let want = if held.get().is_some() || grabbable(&view, x, y) {
-                "col-resize"
-            } else {
-                "text"
+            // Take note on every motion, not just on reaching the ruler: the
+            // cursor may change with the spot under the pointer, and
+            // GtkTextView swaps it itself, hiding it while typing and restoring
+            // its "text" one on the next motion. The hidden one is not worth
+            // restoring.
+            let cursor = view.cursor();
+            let ours = match cursor.as_ref().and_then(|c| c.name()).as_deref() {
+                Some("col-resize") => true,
+                Some("none") => false,
+                _ => {
+                    replaced.replace(cursor);
+                    false
+                }
             };
-            // Compare rather than track a hover state of our own: GtkTextView
-            // swaps the cursor itself, hiding it while typing and restoring its
-            // "text" one on the next motion.
-            if view.cursor().and_then(|c| c.name()).as_deref() != Some(want) {
-                view.set_cursor_from_name(Some(want));
+            if held.get().is_some() || grabbable(&view, x, y) {
+                if !ours {
+                    view.set_cursor_from_name(Some("col-resize"));
+                }
+            } else if ours {
+                view.set_cursor(replaced.borrow().as_ref());
+            }
+        }
+    });
+    motion.connect_leave({
+        let (view, held) = (view.clone(), held.clone());
+        move |_| {
+            let ours = view.cursor().and_then(|c| c.name()).as_deref() == Some("col-resize");
+            if ours && held.get().is_none() {
+                view.set_cursor(replaced.borrow().as_ref());
             }
         }
     });

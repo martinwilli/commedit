@@ -19,7 +19,7 @@ anyhow.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
 sourceview5 = { version = "0.11", features = ["v5_4"] }
 # The Claude pane's terminal.
-vte4 = "0.10"
+vte4 = { version = "0.10", features = ["v0_76"] }
 libspelling = "0.5"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 # Reads `claude plugin list --json` for the Claude pane.

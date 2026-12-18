@@ -205,13 +205,14 @@ an interactive-rebase session.
   pane is off at every launch; turning it off only hides it (the session keeps
   running), and **Compare** leaves it in place. Like the diff view, it draws in
   GitHub's light colors, and runs Claude with its light theme whatever your
-  `/theme` says. The toggle stays greyed out until `claude` is on your `PATH`
-  and the commedit plugin is installed, enabled and recent enough, as an older
-  plugin would open a session of its own behind the window; its tooltip says
-  what's missing and how to fix it, and **Reload** checks again. Any other
-  terminal or agent harness can attach to the window as well: the window prints
-  `COMMEDIT_UI_SOCKET=…` on startup, and the commedit MCP server started with
-  that variable set drives the window's session instead of opening its own.
+  `/theme` says; a right click offers Copy and Paste. The toggle stays greyed
+  out until `claude` is on your `PATH` and the commedit plugin is installed,
+  enabled and recent enough, as an older plugin would open a session of its own
+  behind the window; its tooltip says what's missing and how to fix it, and
+  **Reload** checks again. Any other terminal or agent harness can attach to the
+  window as well: the window prints `COMMEDIT_UI_SOCKET=…` on startup, and the
+  commedit MCP server started with that variable set drives the window's session
+  instead of opening its own.
 
 - **Search the history** — the search box beside the Reload button (focus it with
   `Ctrl+F`) matches what you type against the commit subjects, highlighting the
@@ -284,7 +285,7 @@ dependencies installed first:
 - **libspelling** (GTK 4 spell-check library) for the message-field spell checker.
   It checks against your system's enchant dictionaries, so also install a dictionary
   for your language (e.g. `hunspell-en-us` or `aspell-en`) if you don't have one.
-- **VTE** for GTK 4 (≥ 0.65), the terminal widget of the Claude pane.
+- **VTE** for GTK 4 (≥ 0.76), the terminal widget of the Claude pane.
 
 Install the dependencies, then unpack the tarball and run it:
 

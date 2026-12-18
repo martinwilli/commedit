@@ -10,7 +10,8 @@
 //!
 //! The terminal draws in GitHub's light colors, like the diff view, and claude
 //! runs with its light theme whatever the user picked, as commedit has no dark
-//! mode to follow.
+//! mode to follow. A right click opens a menu to copy the selection or paste
+//! the clipboard.
 //!
 //! The pane sits outside the content stack, in a Paned of its own beside it,
 //! so the Compare page replaces the editor without hiding the agent mid-chat.
@@ -140,6 +141,7 @@ impl AgentPane {
             Some(&rgba(BACKGROUND)),
             &palette.each_ref(),
         );
+        add_context_menu(&terminal);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&terminal)
@@ -403,6 +405,37 @@ impl AgentPane {
         self.ended_label.set_text(note);
         self.ended.set_visible(true);
     }
+}
+
+/// Give `terminal` a context menu to copy its selection and paste the
+/// clipboard, as VTE shows a menu but brings no items for it. Copy is greyed
+/// out while nothing is selected.
+fn add_context_menu(terminal: &vte4::Terminal) {
+    let copy = gio::SimpleAction::new("copy", None);
+    copy.set_enabled(false);
+    let weak = terminal.downgrade();
+    copy.connect_activate(move |_, _| {
+        if let Some(terminal) = weak.upgrade() {
+            terminal.copy_clipboard_format(vte4::Format::Text);
+        }
+    });
+    let paste = gio::SimpleAction::new("paste", None);
+    let weak = terminal.downgrade();
+    paste.connect_activate(move |_, _| {
+        if let Some(terminal) = weak.upgrade() {
+            terminal.paste_clipboard();
+        }
+    });
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&copy);
+    actions.add_action(&paste);
+    terminal.insert_action_group("term", Some(&actions));
+    terminal.connect_selection_changed(move |terminal| copy.set_enabled(terminal.has_selection()));
+
+    let menu = gio::Menu::new();
+    menu.append(Some("_Copy"), Some("term.copy"));
+    menu.append(Some("_Paste"), Some("term.paste"));
+    terminal.set_context_menu_model(Some(&menu));
 }
 
 /// Whether claude and a current commedit plugin are there. With `plugin_dir`,

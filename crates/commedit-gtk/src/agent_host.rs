@@ -10,7 +10,8 @@
 //! shown (a drag, a drop's picker popover); a write is refused while the user
 //! has unsaved edits, naming them; and once a job changed the session, the
 //! window catches up (refreshes, or enters or leaves conflict mode), unless
-//! unsaved edits make that wait for a later job.
+//! unsaved edits make that wait for a later job. An agent may also ask what
+//! the window shows (`ui_context`), answered in turn with the jobs.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -26,17 +27,28 @@ use std::time::Duration;
 
 use commedit_engine::repo::Repo;
 use commedit_engine::trash::Trash;
+use commedit_mcp::dto::{UiContextResp, UiDiffSelectionDto, UiMessageSelectionDto};
 use commedit_mcp::error::invalid;
-use commedit_mcp::host::{serve_socket, Access, SessionHost, SessionJob};
+use commedit_mcp::host::{serve_socket, Access, SessionHost, SessionJob, UiReply};
 use gtk::glib;
 use gtk::prelude::*;
 use rmcp::ErrorData;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::buffer_util::buffer_text;
+use crate::conflict::conflict_header_path;
+use crate::linenums::diff_line_numbers;
 use crate::state::DirtyParts;
 
 /// How often a job waiting out a gesture looks again.
 const BUSY_POLL: Duration = Duration::from_millis(100);
+
+/// Selected text an agent gets is cut after this many bytes.
+pub(crate) const SELECTION_CAP: usize = 4 * 1024;
+
+/// The editor's whole text an agent gets (`ui_context` with `full`) is cut
+/// after this many bytes.
+pub(crate) const DETAIL_CAP: usize = 64 * 1024;
 
 /// The socket the window of process `pid` serves agents on, below the user's
 /// `runtime_dir`.
@@ -70,6 +82,8 @@ pub(crate) struct WindowSession {
     pub(crate) busy: Rc<dyn Fn() -> bool>,
     /// The user's unsaved edits, as the Save button sees them.
     pub(crate) unsaved: Rc<dyn Fn() -> DirtyParts>,
+    /// What the window shows, with the editor's whole text if asked to.
+    pub(crate) context: Rc<dyn Fn(bool) -> UiContextResp>,
     /// Bring the window up to date with a session a job changed.
     pub(crate) catch_up: Rc<dyn Fn()>,
     /// The ids of the operations agents recorded, for Edit history to mark.
@@ -161,18 +175,34 @@ fn refusal(unsaved: &DirtyParts) -> String {
     )
 }
 
+/// What an agent's connection asks of the window's main thread.
+enum Job {
+    /// Tool work against the session.
+    Session(Access, SessionJob),
+    /// What the window shows (`ui_context`).
+    Context(bool, UiReply<UiContextResp>),
+}
+
 /// Run the agents' jobs on the main thread, one at a time and in order, until
 /// the socket stops.
 async fn run_jobs(
     window: WindowSession,
-    mut jobs: mpsc::UnboundedReceiver<(Access, SessionJob)>,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
     stopped: Rc<Cell<bool>>,
 ) {
     // A read moves the session too, at times (a snapshot of new working-copy
     // edits, a `git commit` caught up with). While the user's edits keep the
     // window from catching up, the next job does.
     let mut behind = false;
-    while let Some((access, job)) = jobs.recv().await {
+    while let Some(job) = jobs.recv().await {
+        let (access, job) = match job {
+            Job::Session(access, job) => (access, job),
+            // Reading the widgets needs no gesture to end.
+            Job::Context(full, reply) => {
+                let _ = reply.send(Ok((window.context)(full)));
+                continue;
+            }
+        };
         settle(&*window.busy).await;
         if stopped.get() {
             break;
@@ -204,15 +234,142 @@ async fn settle(busy: &dyn Fn() -> bool) {
 
 /// A host handing each job to the main thread's queue.
 struct WindowHost {
-    jobs: mpsc::UnboundedSender<(Access, SessionJob)>,
+    jobs: mpsc::UnboundedSender<Job>,
+}
+
+impl WindowHost {
+    fn queue(&self, job: Job) -> Result<(), ErrorData> {
+        self.jobs
+            .send(job)
+            .map_err(|_| ErrorData::internal_error("the comm(ed)it window is closed", None))
+    }
 }
 
 impl SessionHost for WindowHost {
     fn submit(&self, access: Access, job: SessionJob) -> Result<(), ErrorData> {
-        self.jobs
-            .send((access, job))
-            .map_err(|_| ErrorData::internal_error("the comm(ed)it window is closed", None))
+        self.queue(Job::Session(access, job))
     }
+
+    fn ui_context(&self, full: bool, reply: UiReply<UiContextResp>) -> Result<(), ErrorData> {
+        self.queue(Job::Context(full, reply))
+    }
+}
+
+/// `text` cut after `max` bytes (at a character boundary), and whether it was.
+pub(crate) fn capped(mut text: String, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    (text, true)
+}
+
+/// The 1-based line span `first..=last`: `3`, or `3-5`.
+fn span(first: u32, last: u32) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
+}
+
+/// The lines (0-based) the selection in `buffer` covers and its text, if any
+/// is selected. A last line the selection only touches at its start doesn't
+/// count, as when whole lines are selected.
+fn selection(buffer: &sourceview5::Buffer) -> Option<(usize, usize, String)> {
+    let (start, end) = buffer.selection_bounds()?;
+    let first = start.line() as usize;
+    let mut last = end.line() as usize;
+    if last > first && end.starts_line() {
+        last -= 1;
+    }
+    Some((first, last, buffer.text(&start, &end, false).to_string()))
+}
+
+/// The text selected in the message editor `buffer`.
+pub(crate) fn message_selection(buffer: &sourceview5::Buffer) -> Option<UiMessageSelectionDto> {
+    let (first, last, text) = selection(buffer)?;
+    let (text, truncated) = capped(text, SELECTION_CAP);
+    Some(UiMessageSelectionDto {
+        lines: span(first as u32 + 1, last as u32 + 1),
+        text,
+        truncated,
+    })
+}
+
+/// The text selected in a diff `buffer`, a combined unified diff or (when
+/// `conflict`) the conflict view, with the file it starts in.
+pub(crate) fn diff_selection(
+    buffer: &sourceview5::Buffer,
+    conflict: bool,
+) -> Option<UiDiffSelectionDto> {
+    let (first, last, text) = selection(buffer)?;
+    let all = buffer_text(buffer);
+    let (file, old_lines, new_lines) = if conflict {
+        // The conflict view's numbers are ours/theirs, not old/new.
+        let file = all
+            .split('\n')
+            .take(first + 1)
+            .filter_map(conflict_header_path)
+            .last();
+        (file.map(str::to_string), None, None)
+    } else {
+        diff_span(&all, first, last)
+    };
+    let (text, truncated) = capped(text, SELECTION_CAP);
+    Some(UiDiffSelectionDto {
+        file: file.unwrap_or_default(),
+        old_lines,
+        new_lines,
+        text,
+        truncated,
+    })
+}
+
+/// What lines `first..=last` (0-based) of the combined diff `text` cover: the
+/// file they start in, and the old- and new-side lines of that file among them.
+fn diff_span(
+    text: &str,
+    first: usize,
+    last: usize,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let numbers = diff_line_numbers(text);
+    let file = lines[..=first.min(lines.len() - 1)]
+        .iter()
+        .rev()
+        .find_map(|line| diff_header_path(line));
+    let (mut old, mut new) = (None::<(u32, u32)>, None::<(u32, u32)>);
+    let widen = |range: &mut Option<(u32, u32)>, n: u32| {
+        *range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+    };
+    for i in first..=last.min(lines.len() - 1) {
+        // The selection's file ends where the next one starts.
+        if i > first && lines[i].starts_with("diff --git ") {
+            break;
+        }
+        if let Some(n) = numbers[i].old {
+            widen(&mut old, n);
+        }
+        if let Some(n) = numbers[i].new {
+            widen(&mut new, n);
+        }
+    }
+    let span = |range: Option<(u32, u32)>| range.map(|(lo, hi)| span(lo, hi));
+    (file.map(str::to_string), span(old), span(new))
+}
+
+/// The path of a `diff --git a/<path> b/<path>` header line, both paths the
+/// same as the diff renderer writes them.
+fn diff_header_path(line: &str) -> Option<&str> {
+    let paths = line.strip_prefix("diff --git a/")?;
+    let half = paths.len().checked_sub(3)? / 2;
+    let (a, b) = (paths.get(..half)?, paths.get(half..)?);
+    (b.strip_prefix(" b/") == Some(a)).then_some(a)
 }
 
 /// Bind the socket at `path` in a directory only the user may enter, which is
@@ -275,7 +432,7 @@ impl AgentSocket {
             .build()?;
         let path = socket_path(runtime_dir, std::process::id());
         let listener = bind(&path)?;
-        let (jobs, queue) = mpsc::unbounded_channel();
+        let (jobs, queue) = mpsc::unbounded_channel::<Job>();
         let host: Arc<dyn SessionHost> = Arc::new(WindowHost { jobs });
         let (stop, stopping) = oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -384,6 +541,64 @@ mod tests {
         assert!(!dead.exists());
         assert!(alive.exists());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn selected_text_is_capped_at_a_character_boundary() {
+        assert_eq!(capped("abc".into(), 3), ("abc".into(), false));
+        assert_eq!(capped("abcd".into(), 3), ("abc".into(), true));
+        // A two-byte character straddling the cap is left out whole.
+        assert_eq!(capped("abé".into(), 3), ("ab".into(), true));
+    }
+
+    const DIFF: &str = "\
+diff --git a/one.c b/one.c
+--- a/one.c
++++ b/one.c
+@@ -10,3 +10,3 @@
+ ten
+-eleven
++ELEVEN
+ twelve
+diff --git a/dir/two words.h b/dir/two words.h
+--- a/dir/two words.h
++++ b/dir/two words.h
+@@ -1,0 +1,2 @@
++new one
++new two";
+
+    #[test]
+    fn a_diff_selection_names_its_file_and_lines() {
+        // From the removed line to the trailing context.
+        assert_eq!(
+            diff_span(DIFF, 5, 7),
+            (
+                Some("one.c".into()),
+                Some("11-12".into()),
+                Some("11-12".into())
+            )
+        );
+        // Only the removed line: no new side.
+        assert_eq!(
+            diff_span(DIFF, 5, 5),
+            (Some("one.c".into()), Some("11".into()), None)
+        );
+        // Into the next file: the lines stop where the selection's file ends.
+        assert_eq!(
+            diff_span(DIFF, 6, 13),
+            (
+                Some("one.c".into()),
+                Some("12".into()),
+                Some("11-12".into())
+            )
+        );
+        // Added lines only, in a path with a space.
+        assert_eq!(
+            diff_span(DIFF, 12, 13),
+            (Some("dir/two words.h".into()), None, Some("1-2".into()))
+        );
+        assert_eq!(diff_header_path("diff --git a/x b/y"), None);
+        assert_eq!(diff_header_path("+diff --git a/x b/x"), None);
     }
 
     #[test]
@@ -502,6 +717,11 @@ mod tests {
                     ..DirtyParts::default()
                 })
             },
+            context: Rc::new(|full| UiContextResp {
+                session: "main".into(),
+                detail: full.then(Default::default),
+                ..UiContextResp::default()
+            }),
             catch_up: {
                 let catch_ups = catch_ups.clone();
                 Rc::new(move || catch_ups.set(catch_ups.get() + 1))
@@ -525,7 +745,8 @@ mod tests {
                         let refused = client.reword(&head, "A (agent)");
                         assert!(refused.contains("(the commit message)"), "{refused}");
                         dirty.store(false, Ordering::SeqCst);
-                        // A gesture holds the job back until it ends.
+                        // A gesture holds the job back until it ends, but not a
+                        // question about what the window shows.
                         busy.store(true, Ordering::SeqCst);
                         let gesture = Duration::from_millis(300);
                         let start = std::time::Instant::now();
@@ -533,6 +754,13 @@ mod tests {
                             std::thread::sleep(gesture);
                             busy.store(false, Ordering::SeqCst);
                         });
+                        let shown = client.request(
+                            "tools/call",
+                            r#"{"name":"ui_context","arguments":{"full":true}}"#,
+                        );
+                        assert!(start.elapsed() < gesture, "the question didn't wait");
+                        assert!(shown.contains("session: main"), "{shown}");
+                        assert!(shown.contains("detail:"), "{shown}");
                         let landed = client.reword(&head, "A (agent)");
                         assert!(start.elapsed() >= gesture, "the job waited for the gesture");
                         assert!(landed.contains("status: clean"), "{landed}");

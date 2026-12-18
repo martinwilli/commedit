@@ -15,7 +15,7 @@ use commedit_engine::diff::{
     ContextExpansion, FileChange, HunkInfo,
 };
 use commedit_engine::graph::{compute_graph, GraphLayout};
-use commedit_engine::history::{history, history_limited, CommitInfo};
+use commedit_engine::history::{history, history_limited, CommitInfo, IdAbbrev};
 use commedit_engine::patch_edit::{
     collapse_diff, deletion_is_safe, move_block_range, plan_edit, strip_selection_prefixes, Cursor,
     EditGesture, EditPlan, Selection,
@@ -27,6 +27,9 @@ use commedit_engine::trash::{Trash, TrashEntry, TrashOp};
 use commedit_engine::tree::FileEdit;
 use commedit_engine::workcopy::WcTarget;
 use commedit_engine::CommitId;
+use commedit_mcp::dto::{
+    UiCommitDto, UiContextResp, UiDetailDto, UiMode, UiUnsavedDto, UiWorkingCopyDto,
+};
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{
@@ -4753,6 +4756,96 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 })
             },
             unsaved: dirty_parts.clone(),
+            context: {
+                let repo = repo.clone();
+                let commits = commits.clone();
+                let pane_mode = pane_mode.clone();
+                let compare_button = compare_button.clone();
+                let viewing_wc = viewing_wc.clone();
+                let selected_wc_branch = selected_wc_branch.clone();
+                let selected_wc_change = selected_wc_change.clone();
+                let selected_changes = selected_changes.clone();
+                let message_buffer = message_buffer.clone();
+                let file_buffer = file_buffer.clone();
+                let compare_buffer = compare_buffer.clone();
+                let dirty_parts = dirty_parts.clone();
+                Rc::new(move |full| {
+                    let repo = repo.borrow();
+                    let review = compare_button.is_active();
+                    let conflict = pane_mode.borrow().is_conflict();
+                    let selected = selected_changes.borrow();
+                    let mode = if review {
+                        UiMode::Review
+                    } else if conflict {
+                        UiMode::Conflict
+                    } else if viewing_wc.get() {
+                        UiMode::WorkingCopy
+                    } else if selected.len() > 1 {
+                        UiMode::Multi
+                    } else {
+                        UiMode::Diff
+                    };
+                    // Abbreviated the way list_history does, so the agent can
+                    // pass them straight back.
+                    let abbrev = IdAbbrev::new(&repo.repo);
+                    let commits = commits.borrow();
+                    let selected = selected
+                        .iter()
+                        .filter_map(|change| commits.iter().find(|c| c.change_id_hex() == *change))
+                        .map(|c| UiCommitDto {
+                            change_id: abbrev.change(&c.change_id),
+                            sha: abbrev.commit(&c.id),
+                            subject: c.subject.clone(),
+                        })
+                        .collect();
+                    let working_copy = if viewing_wc.get() {
+                        selected_wc_branch
+                            .borrow()
+                            .clone()
+                            .zip(selected_wc_change.borrow().clone())
+                            .map(|(branch, entry)| UiWorkingCopyDto { branch, entry })
+                    } else {
+                        None
+                    };
+                    // The Compare page hides the editor and shows a diff of its own.
+                    let diff_buffer = if review {
+                        &compare_buffer
+                    } else {
+                        &file_buffer
+                    };
+                    let unsaved = dirty_parts();
+                    UiContextResp {
+                        session: repo.target_branch_name().unwrap_or("HEAD").to_string(),
+                        editable_branches: repo.editable_branches(),
+                        mode,
+                        selected,
+                        working_copy,
+                        message_selection: (!review)
+                            .then(|| agent_host::message_selection(&message_buffer))
+                            .flatten(),
+                        diff_selection: agent_host::diff_selection(
+                            diff_buffer,
+                            conflict && !review,
+                        ),
+                        unsaved: UiUnsavedDto {
+                            message: unsaved.message,
+                            identity: unsaved.identity,
+                            files: unsaved.files,
+                        },
+                        detail: full.then(|| {
+                            let (diff_text, truncated) = agent_host::capped(
+                                buffer_text(diff_buffer),
+                                agent_host::DETAIL_CAP,
+                            );
+                            UiDetailDto {
+                                message_text: buffer_text(&message_buffer),
+                                diff_text,
+                                truncated,
+                            }
+                        }),
+                    }
+                })
+            },
             // The same reset the user's own edits get: the history and pane, the
             // trash, conflict mode entered, re-shown or left, the Compare page.
             // The Edit history dropdown lists a snapshot of the operations, so

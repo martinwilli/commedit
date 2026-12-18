@@ -62,6 +62,7 @@ mod diff_cues;
 mod dnd;
 mod dragdrop;
 mod fontsize;
+mod git_watch;
 mod lanebranch;
 mod linenums;
 mod msglint;
@@ -3137,10 +3138,21 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         })
     };
 
+    // The session work agents and the git-dir watcher queue up, run in turn on
+    // the main thread once the window's side is built (see `agent_host`).
+    let (jobs, queued_jobs) = agent_host::JobQueue::new();
+    // Catch up when git moves a branch outside the window, as a commit or an
+    // amend typed in a terminal does (see `git_watch`).
+    let git_watch = git_watch::GitWatch::new(repo.borrow().workspace_root(), {
+        let jobs = jobs.clone();
+        move |own| jobs.catch_up_with_git(own)
+    });
+
     // Reload history from the engine, preserving the selected commit by its
     // (rewrite-stable) change id.
     let refresh: Rc<dyn Fn()> = {
         let repo = repo.clone();
+        let git_watch = git_watch.clone();
         let commits = commits.clone();
         let graph = graph.clone();
         let display = display.clone();
@@ -3165,6 +3177,13 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let search_matches = search_matches.clone();
         let search_cursor = search_cursor.clone();
         Rc::new(move || {
+            // What git holds now is what the window is about to show: watch the
+            // branches it shows from here on, and take any write so far, such
+            // as the export of a rewrite that just landed, as its own.
+            {
+                let r = repo.borrow();
+                git_watch.follow(r.is_worktree_bound(), &r.editable_branches());
+            }
             let (loaded, has_more) = {
                 let r = repo.borrow();
                 let limit = history_limit.get();
@@ -4751,8 +4770,9 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     }
 
     // Serve this window's session to agents (see `agent_host`): their edits land
-    // here live, as if the user had made them.
-    let agent_socket = agent_host::AgentSocket::start(
+    // here live, as if the user had made them. The jobs run even without a
+    // socket, as the watcher queues its catch-ups there too.
+    let agent_socket = queued_jobs.serve(
         agent_host::WindowSession {
             repo: repo.clone(),
             trash: trash.clone(),
@@ -4954,11 +4974,14 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             None
         }
     };
-    // Stop serving once the window closes, removing the socket. Not on
-    // destroy: the closures its widgets hold keep the window alive, so GTK
-    // never disposes of it and the process exits without that firing.
+    // Stop running jobs, watching git and serving once the window closes,
+    // removing the socket. Not on destroy: the closures its widgets hold keep
+    // the window alive, so GTK never disposes of it and the process exits
+    // without that firing.
     let agent_socket = RefCell::new(agent_socket);
     window.connect_close_request(move |_| {
+        jobs.stop();
+        git_watch.stop();
         drop(agent_socket.take());
         glib::Propagation::Proceed
     });

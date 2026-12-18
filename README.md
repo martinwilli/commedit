@@ -172,6 +172,15 @@ an interactive-rebase session.
   uncommitted work from one window — Split and per-piece Save work on any of those
   nodes, not just the checked-out launch worktree's.
 
+- **Keeps up with git beside it** — a `git commit` you make in a terminal (or
+  a `git add`, `git stash` or `git checkout -- <file>`) shows up in the window a
+  moment later, with no reload: it watches the branches it shows and the index,
+  though not the worktree itself, so an edit in your editor shows up with your
+  next rewrite. A rewrite of the branch outside the window (an amend, a rebase
+  or a reset) can't be followed, nor can another branch you check out; the
+  status line then asks you to **Reload**. While a rebase or a bisect runs
+  with HEAD detached, the window just waits for it to come back.
+
 - **Review before you're done** — the toolbar's **Review** toggle flips the
   window into a read-only, full-window diff of every content change you've made
   this session: the repository now versus how it was when you opened it.
@@ -413,8 +422,8 @@ lane — which you can fold into a commit, discard, edit, or commit, exactly lik
 the checked-out worktree's — and a rewrite that moves the branch re-materializes
 that worktree's files and index (its own uncommitted changes ride along), so
 editing it no longer desyncs the other checkout. A plain `git commit` you make in
-that worktree out of band is absorbed onto its branch on the next operation,
-rather than reappearing as a phantom uncommitted change. Its uncommitted changes
+that worktree out of band is absorbed onto its branch right away, rather than
+reappearing as a phantom uncommitted change. Its uncommitted changes
 can be **split** into separate pieces and committed one at a time, exactly like
 the checked-out worktree's; only the sub-hunk *partial-selection* commit (via the
 MCP server) remains a launch-worktree capability.

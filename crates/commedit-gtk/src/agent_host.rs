@@ -13,7 +13,9 @@
 //! unsaved edits make that wait for a later job. An agent may also ask what
 //! the window shows (`ui_context`), answered in turn with the jobs, and have
 //! it catch up with the files on disk and with git (`ui_refresh`), which
-//! follows the job rules but for the refusal.
+//! follows the job rules but for the refusal. The git-dir watcher
+//! (`git_watch`) queues the same catch-up whenever git moved something, so
+//! the queue lives on without the socket.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -155,7 +157,10 @@ impl WindowSession {
     /// after editing files or running plain git: absorb the commits made on
     /// HEAD, then snapshot every worktree's uncommitted changes. Whether that
     /// changed the session, or why it can't, for the user and for the agent.
-    fn refresh_from_disk(&self) -> Result<bool, (String, String)> {
+    /// When git wrote no more than the window's `own` rewrite did, the disk
+    /// already is what the session shows, so the snapshot (the step that costs
+    /// on a big worktree) waits for HEAD to have moved after all.
+    fn refresh_from_disk(&self, own: bool) -> Result<bool, (String, String)> {
         let mut repo = self.repo.borrow_mut();
         // Git is frozen while a rewrite is held; the conflict view shows that.
         if repo.is_pending() {
@@ -166,7 +171,13 @@ impl WindowSession {
         }
         let before = fingerprint(&repo);
         repo.sync_to_git_head()
-            .and_then(|_| repo.snapshot_working_copy())
+            .and_then(|synced| {
+                if synced || !own {
+                    repo.snapshot_working_copy()
+                } else {
+                    Ok(())
+                }
+            })
             .map_err(|err| {
                 (
                     format!("Catching up with git failed: {err:#}"),
@@ -226,18 +237,81 @@ fn refusal(unsaved: &DirtyParts) -> String {
     )
 }
 
-/// What an agent's connection asks of the window's main thread.
+/// What an agent's connection, or the git-dir watcher, asks of the window's
+/// main thread.
 enum Job {
     /// Tool work against the session.
     Session(Access, SessionJob),
     /// What the window shows (`ui_context`).
     Context(bool, UiReply<UiContextResp>),
-    /// Catch up with the files on disk and with git (`ui_refresh`).
-    Refresh(UiReply<UiRefreshResp>),
+    /// Catch up with the files on disk and with git: an agent's `ui_refresh`,
+    /// answered, or the watcher's, telling whether git wrote no more than the
+    /// window's `own` rewrite did.
+    Refresh {
+        own: bool,
+        reply: Option<UiReply<UiRefreshResp>>,
+    },
 }
 
-/// Run the agents' jobs on the main thread, one at a time and in order, until
-/// the socket stops.
+/// The window's session work, run on the main thread one job at a time and in
+/// order: what agents ask over the socket, and the catch-ups the git-dir
+/// watcher asks for. Cloning it gives another way in to the same queue.
+#[derive(Clone)]
+pub(crate) struct JobQueue {
+    jobs: mpsc::UnboundedSender<Job>,
+    stopped: Rc<Cell<bool>>,
+}
+
+/// The jobs a [`JobQueue`] holds until [`QueuedJobs::serve`] starts on them.
+pub(crate) struct QueuedJobs {
+    queue: mpsc::UnboundedReceiver<Job>,
+    jobs: JobQueue,
+}
+
+impl JobQueue {
+    /// An empty queue, and what runs it once the window's side is built.
+    pub(crate) fn new() -> (Self, QueuedJobs) {
+        let (jobs, queue) = mpsc::unbounded_channel();
+        let jobs = Self {
+            jobs,
+            stopped: Rc::new(Cell::new(false)),
+        };
+        let queued = QueuedJobs {
+            queue,
+            jobs: jobs.clone(),
+        };
+        (jobs, queued)
+    }
+
+    /// Catch the window up with git, as the watcher asks once git wrote
+    /// something; `own` if that was no more than the window's own rewrite.
+    pub(crate) fn catch_up_with_git(&self, own: bool) {
+        let _ = self.jobs.send(Job::Refresh { own, reply: None });
+    }
+
+    /// Run no more jobs: those queued or still to come are dropped, an
+    /// agent's unanswered.
+    pub(crate) fn stop(&self) {
+        self.stopped.set(true);
+    }
+}
+
+impl QueuedJobs {
+    /// Run the jobs against `window`'s session, until stopped or every way in
+    /// to the queue is gone, and serve the session to agents on this
+    /// process's socket below `runtime_dir`. The jobs run even if the socket
+    /// fails.
+    pub(crate) fn serve(
+        self,
+        window: WindowSession,
+        runtime_dir: &Path,
+    ) -> io::Result<AgentSocket> {
+        glib::spawn_future_local(run_jobs(window, self.queue, self.jobs.stopped.clone()));
+        AgentSocket::start(&self.jobs, runtime_dir)
+    }
+}
+
+/// Run the jobs on the main thread, one at a time and in order, until stopped.
 async fn run_jobs(
     window: WindowSession,
     mut jobs: mpsc::UnboundedReceiver<Job>,
@@ -247,7 +321,14 @@ async fn run_jobs(
     // edits, a `git commit` caught up with). While the user's edits keep the
     // window from catching up, the next job does.
     let mut behind = false;
+    // The note last shown for HEAD the window can't follow, with the session
+    // it was shown for. A rebase moves HEAD for every commit it picks, so the
+    // note shows once for as long as git and the session stay that way.
+    let mut noted = None;
     while let Some(job) = jobs.recv().await {
+        if stopped.get() {
+            break;
+        }
         // Reading the widgets needs no gesture to end.
         if let Job::Context(full, reply) = job {
             let _ = reply.send(Ok((window.context)(full)));
@@ -260,17 +341,24 @@ async fn run_jobs(
         let mut refreshed = None;
         let ran = match job {
             Job::Session(access, job) => window.run(access, job),
-            Job::Refresh(reply) => match window.refresh_from_disk() {
+            Job::Refresh { own, reply } => match window.refresh_from_disk(own) {
                 Ok(changed) => {
-                    refreshed = Some(reply);
+                    noted = None;
+                    refreshed = reply;
                     Ran {
                         changed,
                         touched: Vec::new(),
                     }
                 }
                 Err((note, refusal)) => {
-                    (window.note)(&note);
-                    let _ = reply.send(Err(invalid(refusal)));
+                    let now = (fingerprint(&window.repo.borrow()), note);
+                    if noted.as_ref() != Some(&now) {
+                        (window.note)(&now.1);
+                        noted = Some(now);
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(invalid(refusal)));
+                    }
                     continue;
                 }
             },
@@ -329,7 +417,10 @@ impl SessionHost for WindowHost {
     }
 
     fn ui_refresh(&self, reply: UiReply<UiRefreshResp>) -> Result<(), ErrorData> {
-        self.queue(Job::Refresh(reply))
+        self.queue(Job::Refresh {
+            own: false,
+            reply: Some(reply),
+        })
     }
 }
 
@@ -493,25 +584,25 @@ fn remove_stale_sockets(dir: &Path) {
 }
 
 /// The window's agent socket. Dropping it stops serving: the socket thread
-/// closes every connection and exits, jobs still queued are dropped
-/// unanswered, and the socket file goes away.
+/// closes every connection and exits, and the socket file goes away.
 pub(crate) struct AgentSocket {
     path: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
-    stopped: Rc<Cell<bool>>,
 }
 
 impl AgentSocket {
-    /// Serve `window`'s session on this process's socket below `runtime_dir`.
-    pub(crate) fn start(window: WindowSession, runtime_dir: &Path) -> io::Result<Self> {
+    /// Serve the session `jobs` runs on this process's socket below
+    /// `runtime_dir`.
+    fn start(jobs: &JobQueue, runtime_dir: &Path) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let path = socket_path(runtime_dir, std::process::id());
         let listener = bind(&path)?;
-        let (jobs, queue) = mpsc::unbounded_channel::<Job>();
-        let host: Arc<dyn SessionHost> = Arc::new(WindowHost { jobs });
+        let host: Arc<dyn SessionHost> = Arc::new(WindowHost {
+            jobs: jobs.jobs.clone(),
+        });
         let (stop, stopping) = oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("agent-socket".into())
@@ -540,13 +631,10 @@ impl AgentSocket {
                 return Err(err);
             }
         };
-        let stopped = Rc::new(Cell::new(false));
-        glib::spawn_future_local(run_jobs(window, queue, stopped.clone()));
         Ok(Self {
             path,
             stop: Some(stop),
             thread: Some(thread),
-            stopped,
         })
     }
 
@@ -558,7 +646,6 @@ impl AgentSocket {
 
 impl Drop for AgentSocket {
     fn drop(&mut self) {
-        self.stopped.set(true);
         drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -569,6 +656,8 @@ impl Drop for AgentSocket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     #[test]
@@ -780,31 +869,34 @@ diff --git a/dir/two words.h b/dir/two words.h
         }
     }
 
-    /// The window side end to end, minus the widgets: jobs run on the thread
-    /// iterating the main context, a write waits out a gesture and is refused
-    /// while dirty, the window catches up after one and marks its operation,
-    /// and after a refresh unless dirty or rewritten. Dropping the socket stops
-    /// it all and removes the file.
-    #[test]
-    fn a_window_serves_its_session_until_dropped() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let tmp = tempfile::TempDir::new().unwrap();
+    /// A repository with one commit, `A`, in `tmp`.
+    fn scratch_repo(tmp: &tempfile::TempDir) -> PathBuf {
         let dir = tmp.path().join("repo");
         std::fs::create_dir(&dir).unwrap();
         git(&dir, &["-c", "init.defaultBranch=main", "init", "-q"]);
         std::fs::write(dir.join("f.txt"), "a\n").unwrap();
         git(&dir, &["add", "f.txt"]);
         git(&dir, &["commit", "-q", "-m", "A"]);
-        let head = git(&dir, &["rev-parse", "HEAD"]);
+        dir
+    }
 
-        let repo = Rc::new(RefCell::new(Repo::open(&dir).unwrap()));
-        let busy = Arc::new(AtomicBool::new(false));
-        let dirty = Arc::new(AtomicBool::new(true));
-        let catch_ups = Rc::new(Cell::new(0));
-        let notes: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        let agent_ops = Rc::new(RefCell::new(HashSet::new()));
-        let flashed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    /// What a test window was asked to do.
+    #[derive(Default)]
+    struct Probe {
+        catch_ups: Cell<u32>,
+        notes: RefCell<Vec<String>>,
+        flashed: RefCell<Vec<String>>,
+        agent_ops: Rc<RefCell<HashSet<String>>>,
+    }
+
+    /// A window over `repo` without widgets, as `busy` and `dirty` as those
+    /// say, and what it was asked to do.
+    fn test_window(
+        repo: &Rc<RefCell<Repo>>,
+        busy: &Arc<AtomicBool>,
+        dirty: &Arc<AtomicBool>,
+    ) -> (WindowSession, Rc<Probe>) {
+        let probe = Rc::new(Probe::default());
         let window = WindowSession {
             repo: repo.clone(),
             trash: Rc::new(RefCell::new(Trash::new())),
@@ -825,24 +917,54 @@ diff --git a/dir/two words.h b/dir/two words.h
                 ..UiContextResp::default()
             }),
             catch_up: {
-                let catch_ups = catch_ups.clone();
-                Rc::new(move || catch_ups.set(catch_ups.get() + 1))
+                let probe = probe.clone();
+                Rc::new(move || probe.catch_ups.set(probe.catch_ups.get() + 1))
             },
             note: {
-                let notes = notes.clone();
-                Rc::new(move |note: &str| notes.borrow_mut().push(note.to_string()))
+                let probe = probe.clone();
+                Rc::new(move |note: &str| probe.notes.borrow_mut().push(note.to_string()))
             },
-            agent_ops: agent_ops.clone(),
+            agent_ops: probe.agent_ops.clone(),
             flash: {
-                let flashed = flashed.clone();
-                Rc::new(move |changes: &[String]| flashed.borrow_mut().extend_from_slice(changes))
+                let probe = probe.clone();
+                Rc::new(move |changes: &[String]| {
+                    probe.flashed.borrow_mut().extend_from_slice(changes)
+                })
             },
         };
+        (window, probe)
+    }
+
+    /// Iterate `context` until nothing is left to do for a while.
+    fn drain(context: &glib::MainContext) {
+        for _ in 0..20 {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The window side end to end, minus the widgets: jobs run on the thread
+    /// iterating the main context, a write waits out a gesture and is refused
+    /// while dirty, the window catches up after one and marks its operation,
+    /// and after a refresh unless dirty or rewritten. Dropping the socket stops
+    /// serving and removes the file, and with the queue gone too the job loop
+    /// lets go of the window.
+    #[test]
+    fn a_window_serves_its_session_until_dropped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = scratch_repo(&tmp);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+
+        let repo = Rc::new(RefCell::new(Repo::open(&dir).unwrap()));
+        let busy = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let (window, probe) = test_window(&repo, &busy, &dirty);
 
         let context = glib::MainContext::new();
         context
             .with_thread_default(|| {
-                let socket = AgentSocket::start(window, &tmp.path().join("run")).unwrap();
+                let (jobs, queued) = JobQueue::new();
+                let socket = queued.serve(window, &tmp.path().join("run")).unwrap();
                 let path = socket.path().to_path_buf();
                 let client = std::thread::spawn({
                     let (busy, dirty) = (busy.clone(), dirty.clone());
@@ -901,26 +1023,158 @@ diff --git a/dir/two words.h b/dir/two words.h
                 }
                 client.join().unwrap();
                 // The reword and the first refresh.
-                assert_eq!(catch_ups.get(), 2);
-                assert_eq!(notes.borrow().len(), 1);
-                assert!(notes.borrow()[0].contains("Reload"));
+                assert_eq!(probe.catch_ups.get(), 2);
+                assert_eq!(probe.notes.borrow().len(), 1);
+                assert!(probe.notes.borrow()[0].contains("Reload"));
                 // The reword is the agent's, and its commit is pointed at.
                 let ops = repo.borrow().session_ops().to_vec();
                 assert_eq!(ops.len(), 1);
-                assert!(agent_ops.borrow().contains(&ops[0].id()));
-                assert_eq!(*flashed.borrow(), ops[0].affected());
+                assert!(probe.agent_ops.borrow().contains(&ops[0].id()));
+                assert_eq!(*probe.flashed.borrow(), ops[0].affected());
 
                 let path = socket.path().to_path_buf();
                 drop(socket);
                 assert!(!path.exists());
-                // With the socket thread gone the queue closes, and the job loop
-                // lets go of the window.
-                for _ in 0..100 {
-                    context.iteration(false);
-                }
+                drop(jobs);
+                drain(&context);
                 assert_eq!(Rc::strong_count(&repo), 1);
             })
             .unwrap();
         assert_eq!(git(&dir, &["log", "--format=%s"]), "B amended\nA (agent)");
+    }
+
+    /// The git watcher's catch-up, with no socket to serve: a commit on HEAD
+    /// is caught up with even in a burst taken for the window's own, an edit
+    /// on disk only in one that isn't, a detached HEAD gets a note saying the
+    /// window waits and a rewrite the Reload note, each once however often git
+    /// moves, and a stopped queue runs nothing more.
+    #[test]
+    fn the_watcher_catches_the_window_up_with_git() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = scratch_repo(&tmp);
+        let repo = Rc::new(RefCell::new(Repo::open(&dir).unwrap()));
+        let idle = Arc::new(AtomicBool::new(false));
+        let (window, probe) = test_window(&repo, &idle, &idle);
+
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let (jobs, queued) = JobQueue::new();
+                // A file where the socket's directory should go.
+                let blocked = tmp.path().join("blocked");
+                std::fs::write(&blocked, "").unwrap();
+                assert!(queued.serve(window, &blocked).is_err());
+
+                std::fs::write(dir.join("g.txt"), "g\n").unwrap();
+                git(&dir, &["add", "g.txt"]);
+                git(&dir, &["commit", "-q", "-m", "B"]);
+                jobs.catch_up_with_git(true);
+                drain(&context);
+                assert_eq!(probe.catch_ups.get(), 1);
+
+                std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+                jobs.catch_up_with_git(true);
+                drain(&context);
+                assert_eq!(probe.catch_ups.get(), 1);
+                jobs.catch_up_with_git(false);
+                drain(&context);
+                assert_eq!(probe.catch_ups.get(), 2);
+                assert!(probe.notes.borrow().is_empty());
+
+                // A rebase detaches HEAD while it runs, and moves it for every
+                // commit; the window waits, saying so once.
+                git(&dir, &["checkout", "-q", "--detach"]);
+                jobs.catch_up_with_git(false);
+                jobs.catch_up_with_git(false);
+                drain(&context);
+                assert_eq!(probe.notes.borrow().len(), 1);
+                assert!(probe.notes.borrow()[0].contains("waiting"));
+                git(&dir, &["checkout", "-q", "main"]);
+                jobs.catch_up_with_git(false);
+                drain(&context);
+                assert_eq!(probe.catch_ups.get(), 2);
+
+                git(&dir, &["commit", "-q", "--amend", "-m", "B amended"]);
+                jobs.catch_up_with_git(false);
+                jobs.catch_up_with_git(false);
+                drain(&context);
+                assert_eq!(probe.catch_ups.get(), 2);
+                assert_eq!(probe.notes.borrow().len(), 2);
+                assert!(probe.notes.borrow()[1].contains("Reload"));
+
+                jobs.stop();
+                jobs.catch_up_with_git(false);
+                drain(&context);
+                assert_eq!(probe.notes.borrow().len(), 2);
+                assert_eq!(Rc::strong_count(&repo), 1);
+            })
+            .unwrap();
+    }
+
+    /// No loop: a rewrite the window lands writes the branch's ref and the
+    /// index, which fires the watcher once; its catch-up writes nothing to
+    /// git, so nothing fires again. Taken for the window's own (followed
+    /// right after, as a refresh does), it skips the snapshot; left
+    /// unfollowed, the snapshot finds nothing new.
+    #[test]
+    fn the_window_s_own_rewrite_fires_the_watcher_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = scratch_repo(&tmp);
+        let repo = Rc::new(RefCell::new(Repo::open(&dir).unwrap()));
+        let idle = Arc::new(AtomicBool::new(false));
+        let (window, probe) = test_window(&repo, &idle, &idle);
+        let main = ["main".to_string()];
+
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let (jobs, queued) = JobQueue::new();
+                let blocked = tmp.path().join("blocked");
+                std::fs::write(&blocked, "").unwrap();
+                assert!(queued.serve(window, &blocked).is_err());
+                let fired = Rc::new(RefCell::new(Vec::new()));
+                let watch = crate::git_watch::GitWatch::new(&dir, {
+                    let fired = fired.clone();
+                    let jobs = jobs.clone();
+                    move |own| {
+                        fired.borrow_mut().push(own);
+                        jobs.catch_up_with_git(own);
+                    }
+                });
+                watch.follow(true, &main);
+                // Uncommitted edits ride along and get written back.
+                std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+                let settle = |n: usize| {
+                    let start = std::time::Instant::now();
+                    while fired.borrow().len() < n && start.elapsed() < Duration::from_secs(5) {
+                        drain(&context);
+                    }
+                    // Long enough for anything a catch-up wrote to fire.
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_millis(1500) {
+                        drain(&context);
+                    }
+                };
+
+                let reword = |message: &str| {
+                    let mut repo = repo.borrow_mut();
+                    let head = repo.head_commit_id().unwrap();
+                    repo.rewrite_message(&head, message).unwrap();
+                };
+                reword("A, reworded");
+                watch.follow(true, &main);
+                settle(1);
+                assert_eq!(*fired.borrow(), [true]);
+                assert_eq!(probe.catch_ups.get(), 0);
+
+                reword("A, reworded again");
+                settle(2);
+                assert_eq!(*fired.borrow(), [true, false]);
+                assert_eq!(probe.catch_ups.get(), 0);
+                watch.stop();
+            })
+            .unwrap();
+        assert_eq!(git(&dir, &["log", "--format=%s"]), "A, reworded again");
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "b\n");
     }
 }

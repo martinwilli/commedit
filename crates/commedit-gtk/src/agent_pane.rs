@@ -11,7 +11,7 @@
 //! The terminal draws in GitHub's light colors, like the diff view, and claude
 //! runs with its light theme whatever the user picked, as commedit has no dark
 //! mode to follow. A right click opens a menu to copy the selection or paste
-//! the clipboard.
+//! the clipboard, which Ctrl+Shift+C/V do as well.
 //!
 //! The pane sits outside the content stack, in a Paned of its own beside it,
 //! so the Compare page replaces the editor without hiding the agent mid-chat.
@@ -141,7 +141,7 @@ impl AgentPane {
             Some(&rgba(BACKGROUND)),
             &palette.each_ref(),
         );
-        add_context_menu(&terminal);
+        add_clipboard(&terminal);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&terminal)
@@ -407,10 +407,10 @@ impl AgentPane {
     }
 }
 
-/// Give `terminal` a context menu to copy its selection and paste the
-/// clipboard, as VTE shows a menu but brings no items for it. Copy is greyed
-/// out while nothing is selected.
-fn add_context_menu(terminal: &vte4::Terminal) {
+/// Let `terminal` copy its selection and paste the clipboard, from a context
+/// menu or with Ctrl+Shift+C/V, as VTE shows a menu but brings no items or
+/// keys for it. Copy is greyed out while nothing is selected.
+fn add_clipboard(terminal: &vte4::Terminal) {
     let copy = gio::SimpleAction::new("copy", None);
     copy.set_enabled(false);
     let weak = terminal.downgrade();
@@ -432,9 +432,27 @@ fn add_context_menu(terminal: &vte4::Terminal) {
     terminal.insert_action_group("term", Some(&actions));
     terminal.connect_selection_changed(move |terminal| copy.set_enabled(terminal.has_selection()));
 
+    // The shortcuts see the keys before VTE does, and keep them even with
+    // nothing to copy, as VTE would pass them on to claude.
+    let keys = gtk::ShortcutController::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let menu = gio::Menu::new();
-    menu.append(Some("_Copy"), Some("term.copy"));
-    menu.append(Some("_Paste"), Some("term.paste"));
+    for (label, action, accel) in [
+        ("_Copy", "term.copy", "<Control><Shift>c"),
+        ("_Paste", "term.paste", "<Control><Shift>v"),
+    ] {
+        let item = gio::MenuItem::new(Some(label), Some(action));
+        item.set_attribute_value("accel", Some(&accel.to_variant()));
+        menu.append_item(&item);
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(accel),
+            Some(gtk::CallbackAction::new(move |widget, _| {
+                let _ = widget.activate_action(action, None);
+                glib::Propagation::Stop
+            })),
+        ));
+    }
+    terminal.add_controller(keys);
     terminal.set_context_menu_model(Some(&menu));
 }
 

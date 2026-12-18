@@ -51,7 +51,7 @@ const PANE_MIN: i32 = 360;
 /// The oldest commedit plugin release whose MCP server proxies to a window
 /// and which ships the window's hooks. Bump it whenever the socket protocol
 /// between the window and commedit-mcp changes.
-pub(crate) const AGENT_PLUGIN_MIN: &str = "0.14.0";
+pub(crate) const AGENT_PLUGIN_MIN: &str = "0.14.1";
 
 const READY_TOOLTIP: &str =
     "Run Claude Code beside the history: its edits land in this window, undoable as usual";

@@ -13,8 +13,16 @@ path = "src/main.rs"
 
 [dependencies]
 commedit-engine = { path = "../commedit-engine" }
+# The window serves its session to agents through the MCP server's lib.
+commedit-mcp = { path = "../commedit-mcp", default-features = false }
 anyhow.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
 sourceview5 = { version = "0.11", features = ["v5_4"] }
 libspelling = "0.5"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+# Only for the error type of commedit-mcp's SessionHost.
+rmcp = { version = "3.4", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -333,6 +333,7 @@ diff --git a/y b/y
             resolvable,
             marker_len: 7,
             full_text: full_text.to_string(),
+            loaded: full_text.to_string(),
             exp: ContextExpansion::default(),
             pieces,
             gaps: Vec::new(),

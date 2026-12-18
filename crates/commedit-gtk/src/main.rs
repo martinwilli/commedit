@@ -42,6 +42,7 @@ use syntect::parsing::SyntaxSet;
 
 mod state;
 use crate::state::*;
+mod agent_host;
 mod blame_col;
 mod buffer_util;
 use crate::buffer_util::*;
@@ -1640,7 +1641,9 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     hunk_drag_source.connect_drag_end({
         let post_drag = post_drag.clone();
         let list = list.clone();
+        let drag_hunk_line = drag_hunk_line.clone();
         move |_source, _drag, _delete| {
+            drag_hunk_line.set(-1);
             // Clear the absorb-target pre-highlight painted at drag-begin, whether
             // the drop landed or was cancelled.
             dragdrop::clear_squash_highlights(&list);
@@ -1896,15 +1899,12 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         })
     };
 
-    // Light the Save button only when there is something to save — mirroring the
-    // `save` closure's per-mode notion of "dirty": pending file edits in any
-    // editable pane, plus (for a single selected commit) a changed message or
-    // identity/date. In conflict mode Save resolves the current conflict, so it is
-    // always actionable. Wired to every input that can change that verdict (the
-    // diff, message and identity buffers below) and re-run after each (re)load, so
-    // it resets to insensitive once a fresh, unedited pane is shown.
-    let update_save_sensitivity: Rc<dyn Fn()> = {
-        let save_button = save_button.clone();
+    // The user's unsaved edits, per mode: pending file edits in any editable
+    // pane, plus (for a single selected commit) a changed message or
+    // identity/date; in conflict mode, the conflicted files edited since they
+    // were loaded. Lights the Save button, and refuses an agent's write while
+    // there are any (see `agent_host`).
+    let dirty_parts: Rc<dyn Fn() -> DirtyParts> = {
         let pane_mode = pane_mode.clone();
         let viewing_wc = viewing_wc.clone();
         let selected_change = selected_change.clone();
@@ -1917,38 +1917,49 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let file_buffer = file_buffer.clone();
         let changes = changes.clone();
         let orig_changes = orig_changes.clone();
+        let conflict_view = conflict_view.clone();
         Rc::new(move || {
-            // The diff buffer carries pending file-content edits — the same edits
-            // Save/Split would apply. Shared by every editable pane below.
-            let has_file_edits = || {
-                matches!(
-                    collect_file_edits(
-                        &buffer_text(&file_buffer),
-                        &changes.borrow(),
-                        &orig_changes.borrow(),
-                    ),
-                    Ok(edits) if !edits.is_empty()
-                )
+            // The files the diff buffer carries pending content edits for — the
+            // same edits Save/Split would apply. Shared by every editable pane.
+            let edited_files = || match collect_file_edits(
+                &buffer_text(&file_buffer),
+                &changes.borrow(),
+                &orig_changes.borrow(),
+            ) {
+                Ok(edits) => edits.into_iter().map(|edit| edit.path).collect(),
+                Err(_) => Vec::new(),
             };
-            let dirty = if pane_mode.borrow().is_conflict() {
-                // Save resolves the current conflicted file — always actionable.
-                true
+            if pane_mode.borrow().is_conflict() {
+                DirtyParts {
+                    files: edited_conflict_files(
+                        &buffer_text(&file_buffer),
+                        &conflict_view.borrow(),
+                    ),
+                    ..DirtyParts::default()
+                }
             } else if viewing_wc.get() {
-                // Working-copy entry: pending diff edits can be saved back in place,
-                // and a typed commit message turns the uncommitted changes into a
-                // commit on HEAD. Identity edits alone don't count — they only ride
-                // along with a commit, which needs a message.
-                has_file_edits() || !buffer_text(&message_buffer).trim().is_empty()
+                // Working-copy entry: pending diff edits can be saved back in
+                // place, and a typed commit message turns the uncommitted changes
+                // into a commit on HEAD. Identity edits alone don't count — they
+                // only ride along with a commit, which needs a message.
+                DirtyParts {
+                    message: !buffer_text(&message_buffer).trim().is_empty(),
+                    identity: false,
+                    files: edited_files(),
+                }
             } else if selected_changes.borrow().len() > 1 {
                 // Batch view: any identity field set and differing from its baseline.
                 let baseline = multi_identity_baseline.borrow();
-                (0..4).any(|i| {
-                    let cur = identity_fields[i].text();
-                    !cur.trim().is_empty() && cur.as_str() != baseline[i].as_str()
-                })
+                DirtyParts {
+                    identity: (0..4).any(|i| {
+                        let cur = identity_fields[i].text();
+                        !cur.trim().is_empty() && cur.as_str() != baseline[i].as_str()
+                    }),
+                    ..DirtyParts::default()
+                }
             } else if let Some(change_id) = selected_change.borrow().clone() {
                 // Single commit: message, diff or identity changed vs. the loaded state.
-                let message_dirty = commits
+                let message = commits
                     .borrow()
                     .iter()
                     .find(|c| c.change_id_hex() == change_id)
@@ -1956,11 +1967,28 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                         message_differs(&buffer_text(&message_buffer), &c.description)
                     });
                 let new_identity = read_identity(&identity_fields);
-                let identity_dirty = original_identity.borrow().as_ref() != Some(&new_identity);
-                message_dirty || identity_dirty || has_file_edits()
+                DirtyParts {
+                    message,
+                    identity: original_identity.borrow().as_ref() != Some(&new_identity),
+                    files: edited_files(),
+                }
             } else {
-                false
-            };
+                DirtyParts::default()
+            }
+        })
+    };
+
+    // Light the Save button only when there is something to save. In conflict
+    // mode Save resolves the current conflict, so it is always actionable. Wired
+    // to every input that can change that verdict (the diff, message and
+    // identity buffers below) and re-run after each (re)load, so it resets to
+    // insensitive once a fresh, unedited pane is shown.
+    let update_save_sensitivity: Rc<dyn Fn()> = {
+        let save_button = save_button.clone();
+        let pane_mode = pane_mode.clone();
+        let dirty_parts = dirty_parts.clone();
+        Rc::new(move || {
+            let dirty = pane_mode.borrow().is_conflict() || !dirty_parts().is_clean();
             save_button.set_sensitive(dirty);
         })
     };
@@ -2116,15 +2144,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         Rc::new(move || {
             let cue = CONFLICT_ELISION_LINE;
             let combined = buffer_text(&file_buffer);
-            let buf_lines: Vec<&str> = combined.split('\n').collect();
-            let mut sections: Vec<Vec<&str>> = Vec::new();
-            for &l in &buf_lines {
-                if conflict_header_path(l).is_some() {
-                    sections.push(Vec::new());
-                } else if let Some(cur) = sections.last_mut() {
-                    cur.push(l);
-                }
-            }
+            let sections = conflict_sections(&combined);
             let mut view = conflict_view.borrow_mut();
             for (fv, section) in view.iter_mut().zip(sections.iter()) {
                 if fv.resolvable {
@@ -2240,6 +2260,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     path: path.clone(),
                     resolvable: *resolvable,
                     marker_len,
+                    loaded: full_text.clone(),
                     full_text,
                     exp: ContextExpansion::default(),
                     pieces: Vec::new(),
@@ -4698,6 +4719,97 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             glib::Propagation::Proceed
         });
     }
+
+    // Serve this window's session to agents (see `agent_host`): their edits land
+    // here live, as if the user had made them.
+    let agent_socket = agent_host::AgentSocket::start(
+        agent_host::WindowSession {
+            repo: repo.clone(),
+            trash: trash.clone(),
+            // A drag holds a plan over the rows shown until its rewrite ran at
+            // drag-end, and so does a drop's picker popover (squash mode, lane,
+            // copy or move), which hangs off the history list.
+            busy: {
+                let drag_from = drag_from.clone();
+                let drag_hunk_line = drag_hunk_line.clone();
+                let post_drag = post_drag.clone();
+                let list = list.clone();
+                Rc::new(move || {
+                    drag_from.get().is_some()
+                        || drag_hunk_line.get() >= 0
+                        || post_drag.borrow().is_some()
+                        || agent_host::open_popover(&list).is_some()
+                })
+            },
+            unsaved: dirty_parts.clone(),
+            // The same reset the user's own edits get: the history and pane, the
+            // trash, conflict mode entered, re-shown or left, the Compare page.
+            // The Edit history dropdown lists a snapshot of the operations, so
+            // close it.
+            catch_up: {
+                let repo = repo.clone();
+                let pane_mode = pane_mode.clone();
+                let refresh = refresh.clone();
+                let select_default = select_default.clone();
+                let enter_conflict_mode = enter_conflict_mode.clone();
+                let exit_conflict_mode = exit_conflict_mode.clone();
+                let trash = trash.clone();
+                let trash_list = trash_list.clone();
+                let trash_scroll = trash_scroll.clone();
+                let on_restore = on_restore.clone();
+                let history_button = history_button.clone();
+                let compare_button = compare_button.clone();
+                let render_compare = render_compare.clone();
+                Rc::new(move || {
+                    if let Some(popover) = agent_host::open_popover(&history_button) {
+                        popover.popdown();
+                    }
+                    populate_trash(
+                        &trash_list,
+                        &trash_scroll,
+                        &trash.borrow(),
+                        worktree_bound.then_some(&on_restore),
+                    );
+                    let pending = repo.borrow().pending_conflicts().map(<[_]>::to_vec);
+                    if let Some(conflicts) = pending {
+                        enter_conflict_mode(conflicts);
+                    } else {
+                        let resolving = pane_mode.borrow().is_conflict();
+                        if resolving {
+                            exit_conflict_mode();
+                        }
+                        refresh();
+                        select_default();
+                    }
+                    if compare_button.is_active() {
+                        render_compare();
+                    }
+                })
+            },
+        },
+        &glib::user_runtime_dir(),
+    );
+    let agent_socket = match agent_socket {
+        Ok(socket) => {
+            eprintln!(
+                "commedit: agents reach this window at COMMEDIT_UI_SOCKET={}",
+                socket.path().display()
+            );
+            Some(socket)
+        }
+        Err(err) => {
+            eprintln!("commedit: no agent socket for this window: {err}");
+            None
+        }
+    };
+    // Stop serving once the window closes, removing the socket. Not on
+    // destroy: the closures its widgets hold keep the window alive, so GTK
+    // never disposes of it and the process exits without that firing.
+    let agent_socket = RefCell::new(agent_socket);
+    window.connect_close_request(move |_| {
+        drop(agent_socket.take());
+        glib::Propagation::Proceed
+    });
 
     // Initial population and selection.
     refresh();

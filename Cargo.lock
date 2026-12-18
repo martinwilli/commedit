@@ -284,10 +284,14 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "commedit-engine",
+ "commedit-mcp",
  "gtk4",
  "libspelling",
+ "rmcp",
  "sourceview5",
  "syntect",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

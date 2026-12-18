@@ -225,6 +225,8 @@ pub(crate) struct ConflictFileView {
     /// The file's current full conflict text (source of truth): re-windowed on
     /// render, refreshed from the buffer (capturing edits) on expand/save.
     pub(crate) full_text: String,
+    /// The full conflict text as loaded from the engine, to tell an edit by.
+    pub(crate) loaded: String,
     /// Per-file snippet context expansion (the elision cues widen it).
     pub(crate) exp: ContextExpansion,
     /// Pieces recorded at the last render, for reconstructing the full file.
@@ -243,6 +245,25 @@ impl ConflictCtx {
             .filter(|c| !c.files.is_empty())
             .map(|c| c.change_id_hex())
             .collect()
+    }
+}
+
+/// The user's unsaved edits: what the pane holds that Save would write. Lights
+/// the Save button, and an agent's write is refused while there are any (see
+/// `agent_host`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirtyParts {
+    /// The commit message (for a working-copy `@`, a message typed to commit it).
+    pub(crate) message: bool,
+    /// The author/committer fields.
+    pub(crate) identity: bool,
+    /// The files whose content was edited, in the diff or the conflict view.
+    pub(crate) files: Vec<String>,
+}
+
+impl DirtyParts {
+    pub(crate) fn is_clean(&self) -> bool {
+        !self.message && !self.identity && self.files.is_empty()
     }
 }
 

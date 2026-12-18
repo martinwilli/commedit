@@ -4,7 +4,10 @@ MCP stdio server over the engine (binary `commedit-mcp`). A **lib + thin bin**,
 so tool handlers are integration-tested directly (`tests/*.rs`). Depends on
 `commedit-engine`, `rmcp`, `serde_yaml`. The repository logic lives in the engine
 (see `crates/commedit-engine/CLAUDE.md`); this crate is the agent-facing surface,
-which is a **superset of the GTK app**.
+which is a **superset of the GTK app**. What only the binary needs (its logging,
+the stdio transport and `proxy.rs`) sits behind the default `cli` feature,
+which the bin and the proxy's tests require; the GTK app links the lib with
+`default-features = false`.
 
 ```sh
 cargo run -p commedit-mcp -- /path/to/repo   # MCP server on stdio (defaults to ".")

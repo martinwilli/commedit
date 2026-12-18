@@ -58,7 +58,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session, |repo, _| {
+        self.with_session_mut(req.session, |repo, _| {
             ensure_not_pending(repo)?;
             if !repo.can_undo() {
                 return Err(invalid(
@@ -77,7 +77,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session, |repo, _| {
+        self.with_session_mut(req.session, |repo, _| {
             ensure_not_pending(repo)?;
             if !repo.can_redo() {
                 return Err(invalid(
@@ -98,7 +98,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<JumpToOperationReq>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let max = repo.session_ops().len();
             if req.index > max {

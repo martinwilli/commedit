@@ -146,10 +146,12 @@ pub(crate) fn sessions_view(registry: &Mutex<SessionRegistry>) -> Vec<SessionInf
 }
 
 impl CommeditServer {
-    /// Run `f` against the named session on the blocking thread pool. The
-    /// per-session repo mutex serializes that session's tool work (single writer
-    /// for free) without blocking other sessions; the registry lock is held only
-    /// to resolve + clone the slot, never across the blocking work or an `.await`.
+    /// Run read-only work `f` against the named session on the blocking thread
+    /// pool. Work that may change the session goes through
+    /// [`Self::with_session_mut`] instead. The per-session repo mutex serializes
+    /// that session's tool work (single writer for free) without blocking other
+    /// sessions; the registry lock is held only to resolve + clone the slot,
+    /// never across the blocking work or an `.await`.
     ///
     /// First catches the session up to a git HEAD that moved out of band (a plain
     /// `git commit` the caller made on top of HEAD): jj imports git state only at
@@ -176,6 +178,20 @@ impl CommeditServer {
         })
         .await
         .map_err(|e| ErrorData::internal_error(format!("worker task failed: {e}"), None))?
+    }
+
+    /// Like [`Self::with_session`], for work that may change the session: a
+    /// rewrite, a time-travel, a working-copy commit, fold or discard, or a
+    /// conflict resolution. A dry run only reads, so it takes `with_session`.
+    /// Standalone both run alike; the split is for a host that shares the
+    /// session with a UI, which must hold writes back while the user has
+    /// unsaved edits and refresh after one.
+    pub(crate) async fn with_session_mut<T, F>(&self, id: String, f: F) -> Result<T, ErrorData>
+    where
+        F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.with_session(id, f).await
     }
 }
 

@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 
 use commedit_engine::history::IdAbbrev;
+use commedit_engine::repo::Repo;
+use commedit_engine::trash::Trash;
 use commedit_engine::workcopy::PartialSelection;
 use jj_lib::object_id::ObjectId as _;
 use rmcp::handler::server::wrapper::Parameters;
@@ -70,7 +72,9 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SquashWorkingCopyReq>,
     ) -> Result<Yaml<SquashWorkingCopyResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        let id = req.session.session.clone();
+        let preview = req.dry_run;
+        let fold = move |repo: &mut Repo, _: &mut Trash| -> Result<_, ErrorData> {
             ensure_not_pending(repo)?;
             ensure_worktree_bound(repo)?;
             let SquashWorkingCopyReq {
@@ -154,8 +158,13 @@ impl CommeditServer {
                 remaining: None,
                 working_copy,
             })
-        })
-        .await
+        };
+        // A dry run changes nothing, so it only needs read access.
+        if preview {
+            self.with_session(id, fold).await
+        } else {
+            self.with_session_mut(id, fold).await
+        }
         .map(Yaml)
     }
 
@@ -166,7 +175,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<CommitWorkingCopyReq>,
     ) -> Result<Yaml<CommitWorkingCopyResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             ensure_worktree_bound(repo)?;
             // Track any named new files before checking for changes, so committing a
@@ -228,7 +237,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<CarveWorkingCopyReq>,
     ) -> Result<Yaml<CarveWorkingCopyResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             ensure_worktree_bound(repo)?;
             repo.snapshot_working_copy_tracking(&req.add_paths.clone().unwrap_or_default())
@@ -298,7 +307,9 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<AbsorbWorkingCopyReq>,
     ) -> Result<Yaml<AbsorbWorkingCopyResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        let id = req.session.session.clone();
+        let preview = req.dry_run;
+        let absorb = move |repo: &mut Repo, _: &mut Trash| -> Result<_, ErrorData> {
             ensure_not_pending(repo)?;
             ensure_worktree_bound(repo)?;
             let paths = req.paths.unwrap_or_default();
@@ -348,8 +359,13 @@ impl CommeditServer {
                 applied,
                 working_copy,
             })
-        })
-        .await
+        };
+        // A dry run changes nothing, so it only needs read access.
+        if preview {
+            self.with_session(id, absorb).await
+        } else {
+            self.with_session_mut(id, absorb).await
+        }
         .map(Yaml)
     }
 
@@ -360,7 +376,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<DiscardWorkingCopyReq>,
     ) -> Result<Yaml<OkResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             ensure_worktree_bound(repo)?;
             if !req.confirm {

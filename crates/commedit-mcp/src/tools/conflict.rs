@@ -124,7 +124,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ResolveConflictsReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, trash| {
+        self.with_session_mut(req.session.session.clone(), move |repo, trash| {
             if !repo.is_pending() {
                 return Err(invalid("no conflicted rewrite is pending"));
             }
@@ -212,7 +212,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<AbortResp>, ErrorData> {
-        self.with_session(req.session, |repo, trash| {
+        self.with_session_mut(req.session, |repo, trash| {
             if !repo.is_pending() {
                 return Err(invalid("no conflicted rewrite is pending"));
             }

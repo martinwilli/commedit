@@ -15,7 +15,7 @@ The core invariant: plain `git` always sees an ordinary, attached-HEAD repo. Key
 
 - `repo.rs` — `Repo::open` attaches jj to a throwaway git dir that shares only the ODB with the user's repo (symlinked `objects`). All jj state (op log, refs, detached HEAD) lives in a `TempDir` (`Repo::_workdir`), never touching the user's `.git`. `init_detached`/`load_detached` are the place sensitive to a jj-lib bump.
 - `transparency.rs` — post-rewrite glue (`reattach_head`, `bridge_branch_to_git`, index reset) and session setup (`init_shared_git_dir`, `seed_session_head`).
-- `Repo::sync_to_git_head` — fast-forward sync for out-of-band `git commit`s on HEAD. `reload_repo` handles branch switches or out-of-band rewrites (heavier full reset).
+- `Repo::sync_to_git_head` — fast-forward sync for out-of-band `git commit`s on HEAD. `reload_repo` handles branch switches or out-of-band rewrites (heavier full reset); `Repo::head_state` (a `HeadState`) tells such a rewrite (an amend, rebase or reset, where HEAD no longer descends from the session's tip) from a fast-forward, which the sync itself doesn't, and says where HEAD went when it left the branch (detached, as while a rebase runs, or on another branch), which the sync refuses.
 
 ### Off-worktree branches
 

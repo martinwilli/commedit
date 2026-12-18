@@ -200,6 +200,26 @@ pub struct BranchHead {
     pub is_editable: bool,
 }
 
+/// Where git HEAD stands against the branch a session edits, once git moved
+/// it outside commedit; see [`Repo::head_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadState {
+    /// Where [`Repo::sync_to_git_head`] follows it: on the branch, at the
+    /// session's tip or ahead of it. Also whenever the sync doesn't look (a
+    /// rewrite pending, an off-worktree session).
+    Followed,
+    /// Detached from the branch (its short name), as while a rebase or a
+    /// bisect runs. The sync refuses that until HEAD is back.
+    Detached(String),
+    /// On another branch (its short name), which the sync refuses. For a
+    /// session on a detached HEAD, any branch checked out is another one.
+    OtherBranch(String),
+    /// On the branch, but at a commit that doesn't descend from the session's
+    /// tip, as after an amend, a rebase or a reset. The sync imports that
+    /// like a fast-forward, though only a reopen catches up with it.
+    Rewritten,
+}
+
 impl Repo {
     /// Open the repository at `workspace_root`: spin up a fresh, throwaway jj
     /// workspace whose metadata lives in a temp dir (see [`Self::init_detached`]),
@@ -1394,7 +1414,8 @@ impl Repo {
     /// then, so the live HEAD is still the pre-rewrite tip jj already knows).
     /// Refuses a *branch switch*: a session is scoped to the one checked-out
     /// branch (only its ref is imported), so a different branch genuinely needs a
-    /// fresh [`Self::open`] rather than a catch-up import.
+    /// fresh [`Self::open`] rather than a catch-up import. A *rewrite* can't
+    /// be followed either, see [`Self::head_state`].
     pub fn sync_to_git_head(&mut self) -> Result<bool> {
         if self.is_pending() {
             return Ok(false);
@@ -1438,6 +1459,40 @@ impl Repo {
         )?;
         self.import_git()?;
         Ok(true)
+    }
+
+    /// Where git HEAD went if git moved it outside commedit, and whether
+    /// [`Self::sync_to_git_head`] can follow it there. HEAD may have left the
+    /// session's branch (detached, or on another one), which the sync refuses,
+    /// or moved to a commit that doesn't descend from the session's tip, as
+    /// after an amend, a rebase or a reset. `@` and the session's view still
+    /// sit on the commits git dropped then, so only a reopen catches up with
+    /// that; the sync would import the move regardless.
+    pub fn head_state(&self) -> HeadState {
+        let root = self.workspace.workspace_root();
+        if self.is_pending() || !self.is_worktree_bound() {
+            return HeadState::Followed;
+        }
+        let live_branch = crate::transparency::head_branch(root);
+        if live_branch != self.git_head_branch {
+            return match live_branch {
+                Some(now) => HeadState::OtherBranch(short_branch(&now).to_string()),
+                None => HeadState::Detached(
+                    self.git_head_branch
+                        .as_deref()
+                        .map_or("", short_branch)
+                        .to_string(),
+                ),
+            };
+        }
+        let (Some(live_head), Some(tip)) = (self.head_commit(), self.exported_tip()) else {
+            return HeadState::Followed;
+        };
+        if live_head != tip && !crate::transparency::is_ancestor(root, &tip, &live_head) {
+            HeadState::Rewritten
+        } else {
+            HeadState::Followed
+        }
     }
 
     /// Absorb any out-of-band `git commit` made in a *sibling* worktree before its

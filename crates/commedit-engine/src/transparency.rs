@@ -435,6 +435,16 @@ pub fn head_commit(workspace_root: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Whether commit `ancestor` is `descendant` or one of its ancestors, as
+/// `git merge-base --is-ancestor` tells. `false` when git can't tell.
+pub fn is_ancestor(workspace_root: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .current_dir(workspace_root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Update the index and working tree from `old_rev` to `new_rev` with a two-way
 /// merge, so the working tree mirrors the rewritten tip while preserving any
 /// genuine local edits. Errors if local edits conflict with the update. A no-op

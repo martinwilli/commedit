@@ -8,7 +8,7 @@ mod common;
 
 use commedit_engine::conflict::SaveOutcome;
 use commedit_engine::history::history;
-use commedit_engine::repo::Repo;
+use commedit_engine::repo::{HeadState, Repo};
 
 fn subject_id(repo: &Repo, subject: &str) -> commedit_engine::history::CommitInfo {
     history(&repo.repo, &repo.head_commit_id().expect("head"))
@@ -129,4 +129,49 @@ fn sync_refuses_an_out_of_band_branch_switch() {
     // Back on the branch, the sync follows again.
     common::git(dir, &["checkout", "-q", "main"]);
     assert!(!repo.sync_to_git_head().expect("sync"), "nothing moved");
+}
+
+#[test]
+fn a_rewrite_out_of_band_is_told_from_a_fast_forward() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    common::init_repo(dir, &[("a.txt", "a\n", "A"), ("b.txt", "b\n", "B")]);
+    let mut repo = Repo::open(dir).expect("open");
+    assert_eq!(repo.head_state(), HeadState::Followed, "in sync");
+
+    // A plain commit on top is a fast-forward the sync follows.
+    std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+    common::git(dir, &["add", "c.txt"]);
+    common::git(dir, &["commit", "-q", "-m", "C"]);
+    assert_eq!(repo.head_state(), HeadState::Followed, "a commit on top");
+    repo.sync_to_git_head().expect("sync");
+
+    // An amend, a reset: HEAD no longer descends from the tip the session knows.
+    common::git(dir, &["commit", "-q", "--amend", "-m", "C amended"]);
+    assert_eq!(repo.head_state(), HeadState::Rewritten, "an amend");
+    common::git(dir, &["reset", "-q", "--hard", "HEAD~2"]);
+    assert_eq!(repo.head_state(), HeadState::Rewritten, "a reset");
+}
+
+#[test]
+fn head_off_the_branch_is_told_apart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    common::init_repo(dir, &[("a.txt", "a\n", "A"), ("b.txt", "b\n", "B")]);
+    let repo = Repo::open(dir).expect("open");
+
+    // A rebase or a bisect detaches HEAD while it runs, then comes back.
+    common::git(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    assert_eq!(repo.head_state(), HeadState::Detached("main".into()));
+    common::git(dir, &["checkout", "-q", "main"]);
+    assert_eq!(repo.head_state(), HeadState::Followed);
+    common::git(dir, &["checkout", "-q", "-b", "other"]);
+    assert_eq!(repo.head_state(), HeadState::OtherBranch("other".into()));
+
+    // A session on a detached HEAD sees any branch checked out as another.
+    common::git(dir, &["checkout", "-q", "--detach"]);
+    let detached = Repo::open(dir).expect("open detached");
+    assert_eq!(detached.head_state(), HeadState::Followed);
+    common::git(dir, &["checkout", "-q", "main"]);
+    assert_eq!(detached.head_state(), HeadState::OtherBranch("main".into()));
 }

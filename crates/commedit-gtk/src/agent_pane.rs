@@ -59,6 +59,9 @@ const READY_TOOLTIP: &str =
 /// How long `claude plugin list` may take before the probe gives up.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What the probe's verdicts say to do once fixed, as Reload probes again.
+const RETRY: &str = "then Reload";
+
 /// Settings claude runs with on top of the user's own: its light theme, as
 /// the terminal is light like the diff view, and a dark theme's colors are
 /// meant for a dark background.
@@ -83,7 +86,7 @@ struct Launch {
 }
 
 /// Whether the toggle may open the pane.
-enum Probe {
+pub(crate) enum Probe {
     Checking,
     /// claude runs with these arguments.
     Ready(Vec<String>),
@@ -196,9 +199,7 @@ impl AgentPane {
             launch: RefCell::new(None),
             probe: RefCell::new(Probe::Checking),
             probes: Cell::new(0),
-            plugin_dir: std::env::var_os("COMMEDIT_PLUGIN_DIR")
-                .filter(|dir| !dir.is_empty())
-                .map(|dir| std::path::absolute(&dir).unwrap_or_else(|_| dir.into())),
+            plugin_dir: plugin_dir_from_env(),
         });
 
         let weak = Rc::downgrade(&this);
@@ -283,7 +284,7 @@ impl AgentPane {
         let plugin_dir = self.plugin_dir.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let probe = check(&workdir, plugin_dir.as_deref()).await;
+            let probe = check(&workdir, plugin_dir.as_deref(), RETRY).await;
             if let Some(this) = weak.upgrade() {
                 if this.probes.get() == generation {
                     *this.probe.borrow_mut() = probe;
@@ -456,13 +457,23 @@ fn add_clipboard(terminal: &vte4::Terminal) {
     terminal.set_context_menu_model(Some(&menu));
 }
 
+/// The plugin checkout COMMEDIT_PLUGIN_DIR names for development, made
+/// absolute, as claude runs in the workspace root.
+pub(crate) fn plugin_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("COMMEDIT_PLUGIN_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::absolute(&dir).unwrap_or_else(|_| dir.into()))
+}
+
 /// Whether claude and a current commedit plugin are there. With `plugin_dir`,
-/// claude runs that plugin checkout instead of the installed one.
-async fn check(workdir: &Path, plugin_dir: Option<&Path>) -> Probe {
+/// claude runs that plugin checkout instead of the installed one. A verdict
+/// against says how to fix it, and `retry` (such as "then Reload") how to
+/// look again after that.
+pub(crate) async fn check(workdir: &Path, plugin_dir: Option<&Path>, retry: &str) -> Probe {
     if glib::find_program_in_path("claude").is_none() {
-        return Probe::Unavailable(
-            "claude is not on PATH. Install Claude Code, then Reload.".into(),
-        );
+        return Probe::Unavailable(format!(
+            "claude is not on PATH. Install Claude Code, {retry}."
+        ));
     }
     if let Some(dir) = plugin_dir {
         return if has_server_binary(dir) {
@@ -471,13 +482,13 @@ async fn check(workdir: &Path, plugin_dir: Option<&Path>) -> Probe {
         } else {
             Probe::Unavailable(format!(
                 "COMMEDIT_PLUGIN_DIR has no bin/commedit-mcp-* in {}. Build one as \
-                 plugin/CLAUDE.md says, then Reload.",
+                 plugin/CLAUDE.md says, {retry}.",
                 dir.display()
             ))
         };
     }
     match plugin_list(workdir).await {
-        Ok(json) => match plugin_verdict(&json, AGENT_PLUGIN_MIN) {
+        Ok(json) => match plugin_verdict(&json, AGENT_PLUGIN_MIN, retry) {
             Ok(()) => Probe::Ready(vec!["claude".into()]),
             Err(why) => Probe::Unavailable(why),
         },
@@ -529,9 +540,10 @@ fn has_server_binary(dir: &Path) -> bool {
 }
 
 /// Read `claude plugin list --json`: Ok when the commedit plugin is enabled
-/// and at least `min`, else why not and how to fix it. Every enabled copy
-/// counts, as each one would load its own server.
-fn plugin_verdict(json: &str, min: &str) -> Result<(), String> {
+/// and at least `min`, else why not and how to fix it, `retry` saying how to
+/// look again. Every enabled copy counts, as each one would load its own
+/// server.
+fn plugin_verdict(json: &str, min: &str, retry: &str) -> Result<(), String> {
     let plugins: Vec<serde_json::Value> = serde_json::from_str(json)
         .map_err(|err| format!("Couldn't read claude plugin list's answer: {err}"))?;
     let ours: Vec<&serde_json::Value> = plugins
@@ -543,16 +555,17 @@ fn plugin_verdict(json: &str, min: &str) -> Result<(), String> {
         })
         .collect();
     let Some(first) = ours.first() else {
-        return Err("The commedit plugin isn't installed. Install it, then Reload:\n\
+        return Err(format!(
+            "The commedit plugin isn't installed. Install it, {retry}:\n\
              claude plugin marketplace add https://martinwilli.github.io/commedit/marketplace.json\n\
              claude plugin install commedit@commedit"
-            .into());
+        ));
     };
     let id = |p: &serde_json::Value| p["id"].as_str().unwrap_or_default().to_string();
     let enabled: Vec<_> = ours.iter().filter(|p| p["enabled"] == true).collect();
     if enabled.is_empty() {
         return Err(format!(
-            "The commedit plugin is disabled here. Enable it, then Reload:\n\
+            "The commedit plugin is disabled here. Enable it, {retry}:\n\
              claude plugin enable {}",
             id(first)
         ));
@@ -561,8 +574,8 @@ fn plugin_verdict(json: &str, min: &str) -> Result<(), String> {
         let version = plugin["version"].as_str().unwrap_or("unknown");
         if !version_at_least(version, min) {
             return Err(format!(
-                "The commedit plugin {version} is too old (needs ≥ {min}). Update it, then \
-                 Reload:\nclaude plugin update {}",
+                "The commedit plugin {version} is too old (needs ≥ {min}). Update it, \
+                 {retry}:\nclaude plugin update {}",
                 id(plugin)
             ));
         }
@@ -672,7 +685,7 @@ mod tests {
     }
 
     fn verdict(entries: &[String]) -> Result<(), String> {
-        plugin_verdict(&format!("[{}]", entries.join(",")), "0.14.0")
+        plugin_verdict(&format!("[{}]", entries.join(",")), "0.14.0", RETRY)
     }
 
     #[test]
@@ -715,8 +728,17 @@ mod tests {
     }
 
     #[test]
+    fn plugin_verdict_says_how_to_retry() {
+        let old = format!("[{}]", entry("commedit@commedit", "0.11.1", true));
+        let why = plugin_verdict(&old, "0.14.0", RETRY).unwrap_err();
+        assert!(why.contains("Update it, then Reload:\n"), "{why}");
+        let why = plugin_verdict(&old, "0.14.0", "then try again").unwrap_err();
+        assert!(why.contains("Update it, then try again:\n"), "{why}");
+    }
+
+    #[test]
     fn plugin_verdict_reports_garbage() {
-        let why = plugin_verdict("Error: no", "0.14.0").unwrap_err();
+        let why = plugin_verdict("Error: no", "0.14.0", RETRY).unwrap_err();
         assert!(
             why.starts_with("Couldn't read claude plugin list's answer"),
             "{why}"

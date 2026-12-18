@@ -89,6 +89,10 @@ The **splice/squash planners** live here too. They gate on reachability — `bra
 
 Every clean mutation records a session op. A working-copy-direct edit records via `record_working_copy_op`, whose clean/conflicted gate keys on the **mutated** worktree's `@` (`working_copy_has_conflict_at(target)`), not always the launch's. `undo`/`redo`/`jump_to_op` funnel through `set_op_cursor` → `rewind_to_op` → `export_and_sync`, snapshotting the working copy and reconciling git/disk; the rewind additionally re-materializes any **sibling worktree whose `@` moved** (not just whose branch tip moved — `materialize_changed_worktrees`), so an `@`-only sibling op (edit/discard) tracks the DAG on disk through undo/redo. `session_changes` diffs current vs. session-start tree for the Review toggle.
 
+## Session trash (`trash.rs`)
+
+`Trash { entries: Vec<TrashEntry>, staged: Option<TrashOp> }` is the one trash type both front ends keep per session: each `TrashEntry` is a dropped `CommitInfo` plus its `origin` branch (for routing a restore to the working tree). It is a plain struct the host owns *beside* its `Repo`, not a `Repo` field, so a host can hand out `&mut Repo` and `&mut Trash` at once. A drop, restore or squash-from-trash must not change the trash while its rewrite is held back conflicted, so the change is staged as a `TrashOp::{Push, Remove}` and applied by `settle(&SaveOutcome)`, a no-op on `Conflicts` (call it again once resolution lands clean); `discard_staged` drops it on abort, `clear` on a session restart. `run_staged(op, mutate)` wraps the stage → mutate → settle sequence; a failed mutation leaves the trash as it was, an op staged before it included. The trash is session state, not part of the jj op log, so the engine's undo leaves it alone (the GTK app empties it on a time-travel jump, the MCP server keeps it).
+
 ## Structured diff editing
 
 Three pure, GTK-free modules:
@@ -104,7 +108,7 @@ Three pure, GTK-free modules:
 
 ## Module inventory
 
-`blame.rs` · `cli.rs` · `conflict.rs` · `create.rs` · `diff.rs` · `gitmerge.rs` · `graph.rs` · `history.rs` · `index_cache.rs` · `lib.rs` · `message.rs` · `patch_edit.rs` · `replay.rs` · `repo.rs` · `rewrite.rs` · `split.rs` · `squash.rs` · `tabwidth.rs` · `transparency.rs` · `tree.rs` · `workcopy.rs`. `default_config.toml` is embedded (see *Conventions*).
+`blame.rs` · `cli.rs` · `conflict.rs` · `create.rs` · `diff.rs` · `gitmerge.rs` · `graph.rs` · `history.rs` · `index_cache.rs` · `lib.rs` · `message.rs` · `patch_edit.rs` · `replay.rs` · `repo.rs` · `rewrite.rs` · `split.rs` · `squash.rs` · `tabwidth.rs` · `transparency.rs` · `trash.rs` · `tree.rs` · `workcopy.rs`. `default_config.toml` is embedded (see *Conventions*).
 
 ## Tests
 

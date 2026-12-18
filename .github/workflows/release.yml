@@ -3,12 +3,12 @@
 #   - `commedit-plugin.zip`, a Claude Code plugin bundling the `commedit-mcp`
 #     server binary for every target (see plugin/README.md).
 #
-# The GTK app links dynamically against system GTK4 + GtkSourceView5, so those
-# tarballs are NOT self-contained. The end user must have a compatible runtime
+# The GTK app links dynamically against system GTK4 + GtkSourceView5 (and VTE
+# for its Claude pane), so those tarballs are NOT self-contained. The end user must have a compatible runtime
 # (and `git` on PATH) installed — see the "Installing a binary release" section
 # of README.md:
-#   - Linux:   apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2  (or distro equivalent)
-#   - macOS:   brew install git gtk4 gtksourceview5 libspelling
+#   - Linux:   apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2 libvte-2.91-gtk4-0  (or distro equivalent)
+#   - macOS:   brew install git gtk4 gtksourceview5 libspelling vte3
 # The MCP server (and thus the plugin) only needs `git` on PATH.
 #
 # Push a tag like `v0.1.0` to cut a GitHub Release; or run manually via the
@@ -68,7 +68,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libspelling-1-dev
+          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libspelling-1-dev libvte-2.91-gtk4-dev
 
       # --- macOS: GTK from Homebrew, Rust from rustup ---------------------
       # The runner image pre-taps third-party repos (aws/tap, azure/bicep) we
@@ -79,7 +79,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_REQUIRE_TAP_TRUST: 1
-        run: brew install gtk4 gtksourceview5 libspelling pkg-config
+        run: brew install gtk4 gtksourceview5 libspelling vte3 pkg-config
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

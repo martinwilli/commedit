@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use commedit_engine::diff::closest_match_hint;
 use commedit_engine::history::IdAbbrev;
 use commedit_engine::rewrite::{BatchEdit, Identity};
+use commedit_engine::trash::{TrashEntry, TrashOp};
 use commedit_engine::tree::{replace_checked, FileEdit, ReplaceError, StrReplace};
 use jj_lib::object_id::ObjectId as _;
 use rmcp::handler::server::wrapper::Parameters;
@@ -25,36 +26,9 @@ use crate::server::CommeditServer;
 use crate::session::{
     change_id_set, ensure_not_pending, find_commit, find_trashed, full_history, lookup_ref,
     new_commit_identity, plan_splice, resolve_ref, save_result, save_result_topo,
-    working_copy_status_resp, PendingTrashOp, RefEntry, SpliceTarget, TrashState,
+    working_copy_status_resp, RefEntry, SpliceTarget,
 };
 use crate::wrapper::Yaml;
-
-/// Run a mutation whose trash effect is staged: on an engine error the staged
-/// op must not linger (the mutation never happened), on success it lands only
-/// once the outcome settles clean.
-fn run_staged<F>(
-    repo: &mut commedit_engine::repo::Repo,
-    trash: &mut TrashState,
-    staged: PendingTrashOp,
-    mutate: F,
-) -> Result<commedit_engine::conflict::SaveOutcome, ErrorData>
-where
-    F: FnOnce(
-        &mut commedit_engine::repo::Repo,
-    ) -> anyhow::Result<commedit_engine::conflict::SaveOutcome>,
-{
-    trash.staged = Some(staged);
-    match mutate(repo) {
-        Ok(outcome) => {
-            trash.settle(&outcome);
-            Ok(outcome)
-        }
-        Err(e) => {
-            trash.staged = None;
-            Err(internal(e))
-        }
-    }
-}
 
 /// Lower a request's file list to the engine's `(path, content)` pairs,
 /// refusing an empty list up front (the engine's message names "the diff",
@@ -86,7 +60,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<EditMessageReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -106,7 +80,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<EditIdentityReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -140,7 +114,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<EditCommitsReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             if req.edits.is_empty() {
                 return Err(invalid("edits must not be empty"));
@@ -201,7 +175,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ReplaceFilesReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -225,7 +199,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ReplaceInFileReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             if req.edits.is_empty() {
                 return Err(invalid("edits must not be empty"));
@@ -271,7 +245,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ReplaceInMessageReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             if req.old.is_empty() {
                 return Err(invalid("`old` must not be empty"));
@@ -311,7 +285,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SplitCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -334,7 +308,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<CreateCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (head, commits) = full_history(repo)?;
             let pre = change_id_set(&commits);
@@ -371,7 +345,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<RevertCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (head, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -406,7 +380,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<CherryPickCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (head, commits) = full_history(repo)?;
             let pre = change_id_set(&commits);
@@ -444,7 +418,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<DropCommitReq>,
     ) -> Result<Yaml<DropCommitResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, trash| {
+        self.with_session_mut(req.session.session.clone(), move |repo, trash| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -493,9 +467,15 @@ impl CommeditServer {
                     working_copy,
                 });
             }
-            let outcome = run_staged(repo, trash, PendingTrashOp::Push(Box::new(info)), |repo| {
-                repo.abandon_commit(&id)
-            })?;
+            // The history walk covers the edited branch only, so that is where
+            // the commit came from (a window hosting this session routes a
+            // restore to the working tree by it).
+            let origin = repo.target_branch_name().map(str::to_string);
+            let outcome = trash
+                .run_staged(TrashOp::Push(vec![TrashEntry::new(info, origin)]), || {
+                    repo.abandon_commit(&id)
+                })
+                .map_err(internal)?;
             Ok(DropCommitResp {
                 result: save_result_topo(repo, &outcome, &pre, &anchors)?,
                 dropped,
@@ -513,7 +493,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ReorderCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;
@@ -542,7 +522,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<RestoreCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, trash| {
+        self.with_session_mut(req.session.session.clone(), move |repo, trash| {
             ensure_not_pending(repo)?;
             let info = find_trashed(trash, &req.commit)?;
             let (_, commits) = full_history(repo)?;
@@ -555,9 +535,11 @@ impl CommeditServer {
                 &req.new_parent,
                 req.child.as_deref(),
             )?;
-            let outcome = run_staged(repo, trash, PendingTrashOp::Remove(info.id), |repo| {
-                repo.restore_commit(&mv.target, mv.new_parents, mv.new_children, &mv.new_tip)
-            })?;
+            let outcome = trash
+                .run_staged(TrashOp::Remove(info.id), || {
+                    repo.restore_commit(&mv.target, mv.new_parents, mv.new_children, &mv.new_tip)
+                })
+                .map_err(internal)?;
             save_result_topo(repo, &outcome, &pre, &anchors)
         })
         .await
@@ -571,7 +553,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SquashCommitReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, trash| {
+        self.with_session_mut(req.session.session.clone(), move |repo, trash| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let dest_entries = commits.iter().enumerate().map(|(i, c)| RefEntry::of(c, i));
@@ -606,7 +588,10 @@ impl CommeditServer {
                     .map_err(internal)?;
                 save_result_topo(repo, &outcome, &pre, &anchors)
             } else {
-                let trash_entries = trash.entries.iter().map(|c| RefEntry::of(c, c.clone()));
+                let trash_entries = trash
+                    .entries()
+                    .iter()
+                    .map(|e| RefEntry::of(&e.info, e.info.clone()));
                 let info = resolve_ref(&req.source, trash_entries.collect(), || {
                     invalid(format!(
                         "source {} is neither in the branch history nor in the trash \
@@ -622,9 +607,11 @@ impl CommeditServer {
                         invalid("cannot squash the trashed commit onto itself or off-branch")
                     })?;
                 let message = req.message.clone();
-                let outcome = run_staged(repo, trash, PendingTrashOp::Remove(info.id), |repo| {
-                    repo.squash_restore_into(&src, &dest, mode, message.as_deref())
-                })?;
+                let outcome = trash
+                    .run_staged(TrashOp::Remove(info.id), || {
+                        repo.squash_restore_into(&src, &dest, mode, message.as_deref())
+                    })
+                    .map_err(internal)?;
                 save_result_topo(repo, &outcome, &pre, &anchors)
             }
         })
@@ -639,7 +626,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<MergeOutReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let (_, commits) = full_history(repo)?;
             let idx = find_commit(&commits, &req.commit)?;

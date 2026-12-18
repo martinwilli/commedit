@@ -124,7 +124,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<ResolveConflictsReq>,
     ) -> Result<Yaml<SaveResultDto>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, trash| {
+        self.with_session_mut(req.session.session.clone(), move |repo, trash| {
             if !repo.is_pending() {
                 return Err(invalid("no conflicted rewrite is pending"));
             }
@@ -212,13 +212,13 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<AbortResp>, ErrorData> {
-        self.with_session(req.session, |repo, trash| {
+        self.with_session_mut(req.session, |repo, trash| {
             if !repo.is_pending() {
                 return Err(invalid("no conflicted rewrite is pending"));
             }
             repo.abort().map_err(internal)?;
             // The aborted mutation's trash effect must not land.
-            trash.staged = None;
+            trash.discard_staged();
             Ok(AbortResp {
                 ok: true,
                 head_sha: repo.head_commit_id().map(|id| id.hex()),

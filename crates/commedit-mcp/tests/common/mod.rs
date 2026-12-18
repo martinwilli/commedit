@@ -1,6 +1,6 @@
 //! Shared helpers for the MCP handler tests: building scratch git repos and
 //! inspecting them with plain `git` (copied from the engine's test helpers),
-//! plus constructing a server against such a repo.
+//! plus constructing a server against such a repo, standalone or hosted.
 //!
 //! Each test binary uses a subset of these helpers, so some appear unused per
 //! binary.
@@ -8,18 +8,142 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use commedit_engine::graph::compute_graph;
 use commedit_engine::history::{CommitInfo, ReorderMove};
 use commedit_engine::repo::Repo;
-use commedit_mcp::dto::SessionSel;
+use commedit_engine::trash::Trash;
+use commedit_mcp::dto::{
+    SessionSel, UiCommitDto, UiContextResp, UiDetailDto, UiRefreshResp, UiUnsavedDto,
+};
+use commedit_mcp::error::{internal, invalid};
+use commedit_mcp::host::{Access, SessionHost, SessionJob, UiReply};
 use commedit_mcp::server::CommeditServer;
+use rmcp::ErrorData;
 
 /// Open a server session over the repo at `dir`, the way `main` does. The launch
 /// session's id is the checked-out branch's short-name — `init_repo` uses `main`,
 /// so [`sel`]`("main")` addresses it.
 pub fn open_server(dir: &Path) -> CommeditServer {
     CommeditServer::new(Repo::open(dir).expect("opening the scratch repo"))
+}
+
+/// What a [`TestHost`] refuses a write with while dirty.
+pub const UNSAVED: &str = "the window has unsaved edits (message)";
+
+/// A stand-in for a comm(ed)it window: owns the Repo and Trash on a dedicated
+/// thread (the window's main thread) and runs the jobs there in order,
+/// refusing a write while `dirty` is set. Its window shows the branch tip
+/// selected, and catches up like the real one: absorbing git commits on HEAD
+/// and snapshotting the files on disk.
+pub struct TestHost {
+    jobs: mpsc::Sender<Work>,
+    dirty: Arc<AtomicBool>,
+}
+
+/// What a [`TestHost`] runs on its thread.
+enum Work {
+    Session(Access, SessionJob),
+    Context(bool, UiReply<UiContextResp>),
+    Refresh(UiReply<UiRefreshResp>),
+}
+
+impl TestHost {
+    pub fn spawn(mut repo: Repo) -> Arc<Self> {
+        let (jobs, queue) = mpsc::channel::<Work>();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let unsaved = dirty.clone();
+        std::thread::spawn(move || {
+            let mut trash = Trash::new();
+            for work in queue {
+                let dirty = unsaved.load(Ordering::SeqCst);
+                match work {
+                    Work::Session(access, job) => {
+                        if access == Access::Write && dirty {
+                            job(Err(invalid(UNSAVED)));
+                        } else {
+                            job(Ok((&mut repo, &mut trash)));
+                        }
+                    }
+                    Work::Context(full, reply) => {
+                        let _ = reply.send(Ok(test_context(&repo, dirty, full)));
+                    }
+                    Work::Refresh(reply) => {
+                        let before = repo.repo.op_id().clone();
+                        let caught_up = repo
+                            .sync_to_git_head()
+                            .and_then(|_| repo.snapshot_working_copy())
+                            .map(|()| UiRefreshResp {
+                                changed: *repo.repo.op_id() != before,
+                                deferred: dirty,
+                            })
+                            .map_err(internal);
+                        let _ = reply.send(caught_up);
+                    }
+                }
+            }
+        });
+        Arc::new(Self { jobs, dirty })
+    }
+
+    pub fn set_dirty(&self, dirty: bool) {
+        self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    fn queue(&self, work: Work) -> Result<(), ErrorData> {
+        self.jobs
+            .send(work)
+            .map_err(|_| ErrorData::internal_error("the window is gone", None))
+    }
+}
+
+/// What a [`TestHost`]'s window shows: the branch tip selected, the message
+/// edited while dirty.
+fn test_context(repo: &Repo, dirty: bool, full: bool) -> UiContextResp {
+    let tip = repo
+        .head_commit_id()
+        .and_then(|id| commedit_engine::history::history_limited(&repo.repo, &id, 0, 1).ok())
+        .and_then(|(mut commits, _)| commits.pop());
+    UiContextResp {
+        session: repo.target_branch_name().unwrap_or("HEAD").to_string(),
+        editable_branches: repo.editable_branches(),
+        detail: full.then(|| UiDetailDto {
+            message_text: tip
+                .as_ref()
+                .map(|c| c.description.clone())
+                .unwrap_or_default(),
+            ..UiDetailDto::default()
+        }),
+        selected: tip
+            .into_iter()
+            .map(|c| UiCommitDto {
+                change_id: c.change_id_hex(),
+                sha: c.id_hex(),
+                subject: c.subject,
+            })
+            .collect(),
+        unsaved: UiUnsavedDto {
+            message: dirty,
+            ..UiUnsavedDto::default()
+        },
+        ..UiContextResp::default()
+    }
+}
+
+impl SessionHost for TestHost {
+    fn submit(&self, access: Access, job: SessionJob) -> Result<(), ErrorData> {
+        self.queue(Work::Session(access, job))
+    }
+
+    fn ui_context(&self, full: bool, reply: UiReply<UiContextResp>) -> Result<(), ErrorData> {
+        self.queue(Work::Context(full, reply))
+    }
+
+    fn ui_refresh(&self, reply: UiReply<UiRefreshResp>) -> Result<(), ErrorData> {
+        self.queue(Work::Refresh(reply))
+    }
 }
 
 /// The session selector for id `id` — every session-operating tool now requires

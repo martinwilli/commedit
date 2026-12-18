@@ -2,7 +2,8 @@
 # Launch the bundled commedit-mcp server for this OS/architecture.
 #
 # The plugin ships one prebuilt binary per supported target; this script picks
-# the matching one and execs it, forwarding the repository path. It is invoked
+# the matching one and execs it, forwarding the repository path, or the
+# --ui-context/--ui-refresh flag of a hook client (see ../hooks). It is invoked
 # as `sh launch.sh <repo>` (see ../.mcp.json), so it needs no execute bit
 # itself, and it chmod +x's the selected binary before exec — together that
 # makes the plugin work even if the upload/install path drops Unix permissions.
@@ -35,6 +36,11 @@ if [ ! -f "$bin" ]; then
 fi
 # Self-heal the executable bit in case the distribution channel dropped it.
 [ -x "$bin" ] || chmod +x "$bin" 2>/dev/null || true
+
+# The hook clients (see ../hooks) take their flag as is.
+case "${1-}" in
+    --ui-context | --ui-refresh) exec "$bin" "$1" ;;
+esac
 
 # Forward the repository path only when it resolves to a real directory;
 # otherwise let the binary fall back to its own default (the current directory).

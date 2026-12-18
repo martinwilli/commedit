@@ -27,10 +27,10 @@ Run `cargo fmt` and `cargo clippy --workspace --all-targets` before committing, 
 
 ## Architecture
 
-Three crates, split so the rewrite logic carries no GTK dependency and is unit-testable headless. The dependency direction is one-way: both front-ends depend on the engine, never the reverse.
+Three crates, split so the rewrite logic carries no GTK dependency and is unit-testable headless. The dependency direction is one-way: both front-ends depend on the engine, never the reverse. The GTK app also depends on the MCP lib, to serve its own session to agents; the MCP crate never depends on GTK.
 
 - **`commedit-engine`** — all repository logic, built on `jj-lib` (jujutsu). Lib-only. → [`crates/commedit-engine/CLAUDE.md`](crates/commedit-engine/CLAUDE.md)
-- **`commedit-gtk`** — the UI (binary `commedit`). Depends on the engine. → [`crates/commedit-gtk/CLAUDE.md`](crates/commedit-gtk/CLAUDE.md)
+- **`commedit-gtk`** — the UI (binary `commedit`). Depends on the engine, and on the MCP lib for the window's agent socket. → [`crates/commedit-gtk/CLAUDE.md`](crates/commedit-gtk/CLAUDE.md)
 - **`commedit-mcp`** — MCP stdio server over the engine (binary `commedit-mcp`); a lib + thin bin. The MCP surface is a superset of the GTK app. → [`crates/commedit-mcp/CLAUDE.md`](crates/commedit-mcp/CLAUDE.md)
 
 Beyond the crates, [`plugin/`](plugin/CLAUDE.md) bundles `commedit-mcp` as a Claude Code plugin (distributed through the marketplace each release deploys to GitHub Pages) and [`dogfood/`](dogfood/CLAUDE.md) is the teacher↔student tournament that stress-tests the MCP surface and bundled agent/skills — each has its own `CLAUDE.md`.

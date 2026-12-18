@@ -6,7 +6,7 @@
 //! the vocabulary without depending on each other.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use commedit_engine::conflict::ConflictedCommit;
@@ -14,6 +14,7 @@ use commedit_engine::diff::{ConflictPiece, ContextExpansion};
 use commedit_engine::graph::GraphLayout;
 use commedit_engine::history::CommitInfo;
 use commedit_engine::repo::Repo;
+use commedit_engine::trash::Trash;
 use commedit_engine::workcopy::WorkingCopyEntry;
 use gtk::{Box as GtkBox, Button, Label, ListBox, ListBoxRow, ScrolledWindow};
 
@@ -224,6 +225,8 @@ pub(crate) struct ConflictFileView {
     /// The file's current full conflict text (source of truth): re-windowed on
     /// render, refreshed from the buffer (capturing edits) on expand/save.
     pub(crate) full_text: String,
+    /// The full conflict text as loaded from the engine, to tell an edit by.
+    pub(crate) loaded: String,
     /// Per-file snippet context expansion (the elision cues widen it).
     pub(crate) exp: ContextExpansion,
     /// Pieces recorded at the last render, for reconstructing the full file.
@@ -245,17 +248,23 @@ impl ConflictCtx {
     }
 }
 
-/// A trash-list change deferred while a dropped/restored commit's rewrite is held
-/// back for conflict resolution. The rewrite isn't applied to git until the
-/// conflicts clear, so the trash list must not change yet either: the op is
-/// applied on a clean resolution and discarded on abort. `Drop` adds the
-/// commit(s) to the trash (a history→trash drop that conflicted — one entry per
-/// commit for a multi-selection drop, each paired with its origin branch short-
-/// name for restore routing); `Restore` removes one (a trash→history restore
-/// that conflicted).
-pub(crate) enum PendingTrashOp {
-    Drop(Vec<(CommitInfo, Option<String>)>),
-    Restore(Box<CommitInfo>),
+/// The user's unsaved edits: what the pane holds that Save would write. Lights
+/// the Save button, and an agent's write is refused while there are any (see
+/// `agent_host`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirtyParts {
+    /// The commit message (for a working-copy `@`, a message typed to commit it).
+    pub(crate) message: bool,
+    /// The author/committer fields.
+    pub(crate) identity: bool,
+    /// The files whose content was edited, in the diff or the conflict view.
+    pub(crate) files: Vec<String>,
+}
+
+impl DirtyParts {
+    pub(crate) fn is_clean(&self) -> bool {
+        !self.message && !self.identity && self.files.is_empty()
+    }
 }
 
 /// Which side(s) of a conflict block a quick-resolve action keeps.
@@ -383,14 +392,11 @@ pub(crate) struct Data {
     /// Commit index → display-row index, the reverse of [`row_commit_index`],
     /// for re-selecting / highlighting a commit by index after a refresh.
     pub(crate) commit_rows: Rc<RefCell<Vec<usize>>>,
-    pub(crate) trashed: Rc<RefCell<Vec<CommitInfo>>>,
-    /// Each trashed commit's origin branch (change-id hex → branch short-name),
-    /// recorded when it is dropped to the trash so "restore to working tree" can
-    /// route the changes back to *that* branch's worktree `@` rather than always
-    /// the launch one. Absent ⇒ restore falls back to the launch worktree.
-    pub(crate) trashed_origin: Rc<RefCell<HashMap<String, String>>>,
-    /// A trash-list change deferred until a conflicted drop/restore resolves.
-    pub(crate) pending_trash_op: Rc<RefCell<Option<PendingTrashOp>>>,
+    /// The session trash: dropped commits, each with the origin branch "restore
+    /// to working tree" routes back to, plus the trash change a conflicted
+    /// drop/restore is waiting on (applied on a clean resolution, discarded on
+    /// abort).
+    pub(crate) trash: Rc<RefCell<Trash>>,
     pub(crate) selected_change: Rc<RefCell<Option<String>>>,
     /// The full multi-selection as change ids, newest-first (the anchor
     /// `selected_change` is its first entry). `dragdrop` reads it to drag the

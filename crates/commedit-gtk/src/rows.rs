@@ -10,6 +10,7 @@ use std::rc::Rc;
 use commedit_engine::graph::GraphLayout;
 use commedit_engine::history::CommitInfo;
 use commedit_engine::transparency::{RefDecoration, RefKind};
+use commedit_engine::trash::Trash;
 use commedit_engine::workcopy::WorkingCopyEntry;
 use gtk::prelude::*;
 use gtk::{Box as GtkBox, Label, ListBox, ListBoxRow, Orientation, Overlay, ScrolledWindow};
@@ -1061,9 +1062,10 @@ pub(crate) fn scroll_row_into_view(scroll: &ScrolledWindow, list: &ListBox, idx:
 pub(crate) fn populate_trash(
     list: &ListBox,
     scroll: &ScrolledWindow,
-    commits: &[CommitInfo],
+    trash: &Trash,
     on_restore: Option<&RestoreToWorktreeCallback>,
 ) {
+    let commits: Vec<CommitInfo> = trash.entries().iter().map(|e| e.info.clone()).collect();
     scroll.set_visible(!commits.is_empty());
     // No ref pills and no ancestry graph in the trash: a dropped commit was just
     // cut out of its branch, so neither applies here. No revert or merge-out button
@@ -1071,7 +1073,7 @@ pub(crate) fn populate_trash(
     // (when `on_restore` is given) pulls its changes into the working tree.
     populate_rows(
         list,
-        commits,
+        &commits,
         false,
         &HashSet::new(),
         &BTreeMap::new(),

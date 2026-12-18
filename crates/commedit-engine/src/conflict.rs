@@ -116,6 +116,11 @@ impl OpEntry {
     pub fn affected(&self) -> &[String] {
         &self.affected
     }
+    /// The jj operation's id (hex), unique for the session and stable across
+    /// undo/redo, so a front end can key on it.
+    pub fn id(&self) -> String {
+        self.op.id().hex()
+    }
 }
 
 /// A conflicted commit awaiting resolution.

@@ -1,4 +1,4 @@
-//! The MCP server type: shared session state, router assembly and the
+//! The MCP server type: its session backend, router assembly and the
 //! `ServerHandler` implementation with the agent-facing instructions.
 
 use std::sync::{Arc, Mutex};
@@ -6,17 +6,30 @@ use std::sync::{Arc, Mutex};
 use commedit_engine::repo::Repo;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{tool_handler, ServerHandler};
+use rmcp::{tool_handler, ErrorData, ServerHandler};
 
-use crate::session::SessionRegistry;
+use crate::host::{self, Access, SessionHost};
+use crate::session::{session_id_for, SessionRegistry};
 
-/// A multi-tenant server over one repository: it hosts several independent
-/// editing sessions (one per branch/worktree), each addressed by id on every
-/// tool call. Cheap to clone — all state is behind the registry `Arc`. See
-/// [`SessionRegistry`] for the locking model.
+/// Where a server's sessions live.
+#[derive(Clone)]
+pub(crate) enum Backend {
+    /// The standalone server's own sessions, opened and closed by the agent.
+    Registry(Arc<Mutex<SessionRegistry>>),
+    /// The one session of a host (a comm(ed)it window), which owns its Repo
+    /// and runs the tool work as jobs.
+    Hosted(Arc<dyn SessionHost>),
+}
+
+/// The MCP server. Standalone it is multi-tenant over one repository: it hosts
+/// several independent editing sessions (one per branch/worktree), each
+/// addressed by id on every tool call (see [`SessionRegistry`] for the locking
+/// model). Built by [`Self::new_hosted`], it serves the one session of a
+/// [`SessionHost`] instead. Cheap to clone — all state is behind `Arc`s.
 #[derive(Clone)]
 pub struct CommeditServer {
-    pub(crate) sessions: Arc<Mutex<SessionRegistry>>,
+    pub(crate) backend: Backend,
+    instructions: Arc<str>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -29,20 +42,52 @@ impl CommeditServer {
     pub fn new(repo: Repo) -> Self {
         let root = repo.workspace_root().to_path_buf();
         Self {
-            sessions: Arc::new(Mutex::new(SessionRegistry::with_launch_session(root, repo))),
-            tool_router: Self::router_read()
-                + Self::router_mutate()
-                + Self::router_workcopy()
-                + Self::router_conflict()
-                + Self::router_ops(),
+            backend: Backend::Registry(Arc::new(Mutex::new(SessionRegistry::with_launch_session(
+                root, repo,
+            )))),
+            instructions: INSTRUCTIONS.into(),
+            tool_router: Self::router(),
         }
     }
 
-    /// A clone of the session registry handle. `main` grabs this before `serve`
-    /// consumes the server, so it can flush every session's index cache at clean
-    /// shutdown (see [`SessionRegistry::flush_all_caches`]).
-    pub fn sessions_handle(&self) -> Arc<Mutex<SessionRegistry>> {
-        self.sessions.clone()
+    /// Build a server for one connection to `host`, serving only the host's
+    /// session; the session lifecycle tools are refused. Asks the host for its
+    /// session first, so the instructions name it as of connect time. Fails
+    /// only when the host is gone.
+    pub async fn new_hosted(host: Arc<dyn SessionHost>) -> Result<Self, ErrorData> {
+        let (session, worktree_bound) = host::run(&*host, Access::Read, |repo, _| {
+            Ok((session_id_for(repo), repo.is_worktree_bound()))
+        })
+        .await?;
+        Ok(Self {
+            backend: Backend::Hosted(host),
+            instructions: format!(
+                "{INSTRUCTIONS}\n\n{}",
+                hosted_instructions(&session, worktree_bound)
+            )
+            .into(),
+            // Only a window has something to show and to catch up.
+            tool_router: Self::router() + Self::router_ui(),
+        })
+    }
+
+    fn router() -> ToolRouter<Self> {
+        Self::router_read()
+            + Self::router_mutate()
+            + Self::router_workcopy()
+            + Self::router_conflict()
+            + Self::router_ops()
+    }
+
+    /// A clone of the session registry handle, `None` for a hosted server. `main`
+    /// grabs this before `serve` consumes the server, so it can flush every
+    /// session's index cache at clean shutdown (see
+    /// [`SessionRegistry::flush_all_caches`]).
+    pub fn sessions_handle(&self) -> Option<Arc<Mutex<SessionRegistry>>> {
+        match &self.backend {
+            Backend::Registry(sessions) => Some(sessions.clone()),
+            Backend::Hosted(_) => None,
+        }
     }
 }
 
@@ -120,11 +165,41 @@ renders as a literal block scalar, or — when a line has a tab or trailing \
 whitespace — as a YAML sequence of one string per line; rejoin those with \
 newlines.";
 
+/// The paragraph a hosted server appends to [`INSTRUCTIONS`]. An agent reaches
+/// the window through its plain commedit plugin, with no extra system prompt,
+/// so this is the one place to tell it about the window.
+fn hosted_instructions(session: &str, worktree_bound: bool) -> String {
+    let mut text = format!(
+        "\
+Window session: this server is attached to a comm(ed)it window the user is \
+watching, and serves only that window's session, `{session}`: pass it as \
+`session` on every tool. Your edits show up live in the window, whose Edit \
+history can undo them. open_session, close_session and reload_repo are refused, \
+as the window owns the session (the user reloads it with the window's Reload \
+button). A mutation is refused while the window holds unsaved edits; the \
+refusal names them, so ask the user to Save or Discard them, then retry. Prefer \
+commedit tools over `git rebase`, `git commit --amend` or `git reset`: history \
+rewritten behind the window's back forces the user to Reload it. ui_context tells \
+what the window shows: the selected commits, the text the user selected in the \
+message or diff, and their unsaved edits. After editing files on disk or running \
+plain git, call ui_refresh so the window catches up. (In Claude Code the commedit \
+plugin's hooks do both for you: the context arrives with every prompt.)"
+    );
+    if !worktree_bound {
+        text.push_str(&format!(
+            " The window edits `{session}` off-worktree, so the files on disk (your \
+             working directory included) belong to another branch: never edit them \
+             to change this one."
+        ));
+    }
+    text
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CommeditServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("commedit", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(&*self.instructions)
     }
 }

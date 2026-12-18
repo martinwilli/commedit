@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use commedit_engine::conflict::{ConflictedCommit, SaveOutcome};
-use commedit_engine::diff::{classify_conflict_lines, ConflictLineKind};
+use commedit_engine::diff::{classify_conflict_lines, reconstruct_conflict_file, ConflictLineKind};
 use commedit_engine::graph::compute_graph;
 use commedit_engine::history::history_limited_multi;
 use gtk::prelude::*;
@@ -19,7 +19,7 @@ use crate::buffer_util::buffer_text;
 use crate::diff_cues::{expand_color, GutterCue};
 use crate::rows::{populate_history, populate_trash};
 use crate::state::{
-    first_commit_row, Callbacks, ConflictCtx, Data, DisplayRow, PaneMode, PendingTrashOp,
+    first_commit_row, Callbacks, ConflictCtx, ConflictFileView, Data, DisplayRow, PaneMode,
     RestoreToWorktreeCallback, Side, Widgets, CONFLICT_ELISION_LINE, CONFLICT_STRUCTURAL_NOTICE,
     CONFLICT_WINDOW_MAX, HISTORY_PAGE, SAVE_HINT_CONFLICT, SAVE_HINT_DIFF,
 };
@@ -34,6 +34,36 @@ pub(crate) fn conflict_header_line(path: &str) -> String {
 pub(crate) fn conflict_header_path(line: &str) -> Option<&str> {
     line.strip_prefix("\u{2500}\u{2500}\u{2500} ")
         .and_then(|r| r.strip_suffix(" \u{2500}\u{2500}\u{2500}"))
+}
+
+/// The combined conflict view's `text` split into its per-file sections: the
+/// lines below each file's header line, in file order.
+pub(crate) fn conflict_sections(text: &str) -> Vec<Vec<&str>> {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in text.split('\n') {
+        if conflict_header_path(line).is_some() {
+            sections.push(Vec::new());
+        } else if let Some(section) = sections.last_mut() {
+            section.push(line);
+        }
+    }
+    sections
+}
+
+/// The resolvable files of `view` the user edited in the combined conflict view
+/// `text`: those whose section reconstructs to another text than they loaded
+/// with. Expanding an elision keeps an edit, so this compares full texts rather
+/// than the rendered snippets.
+pub(crate) fn edited_conflict_files(text: &str, view: &[ConflictFileView]) -> Vec<String> {
+    view.iter()
+        .zip(conflict_sections(text))
+        .filter(|(fv, section)| {
+            fv.resolvable
+                && reconstruct_conflict_file(section, &fv.pieces, CONFLICT_ELISION_LINE)
+                    != fv.loaded
+        })
+        .map(|(fv, _)| fv.path.clone())
+        .collect()
 }
 
 /// Whether `line` is a structural line of the combined conflict view's layout
@@ -526,9 +556,7 @@ pub(crate) fn build_resolve_current(
     let pane_mode = d.pane_mode.clone();
     let selected_change = d.selected_change.clone();
     let conflict_view = d.conflict_view.clone();
-    let trashed = d.trashed.clone();
-    let trashed_origin = d.trashed_origin.clone();
-    let pending_trash_op = d.pending_trash_op.clone();
+    let trash = d.trash.clone();
     let trash_list = w.trash_list.clone();
     let trash_scroll = w.trash_scroll.clone();
     Rc::new(move || {
@@ -576,33 +604,13 @@ pub(crate) fn build_resolve_current(
                 // The held-back rewrite is now exported, so apply the trash change
                 // that was waiting on it (the dropped commit lands in the trash, or
                 // the restored one leaves it).
-                if let Some(op) = pending_trash_op.borrow_mut().take() {
-                    match op {
-                        PendingTrashOp::Drop(entries) => {
-                            let mut om = trashed_origin.borrow_mut();
-                            let mut t = trashed.borrow_mut();
-                            for (info, origin) in entries {
-                                if let Some(branch) = origin {
-                                    om.insert(info.change_id_hex(), branch);
-                                }
-                                t.push(info);
-                            }
-                        }
-                        PendingTrashOp::Restore(info) => {
-                            let change_hex = info.change_id_hex();
-                            trashed
-                                .borrow_mut()
-                                .retain(|c| c.change_id_hex() != change_hex);
-                            trashed_origin.borrow_mut().remove(&change_hex);
-                        }
-                    }
-                    populate_trash(
-                        &trash_list,
-                        &trash_scroll,
-                        &trashed.borrow(),
-                        on_restore.as_ref(),
-                    );
-                }
+                trash.borrow_mut().settle(&SaveOutcome::Clean);
+                populate_trash(
+                    &trash_list,
+                    &trash_scroll,
+                    &trash.borrow(),
+                    on_restore.as_ref(),
+                );
                 exit_conflict_mode();
                 refresh();
                 show_status("Conflicts resolved — rewrite applied.");
@@ -641,7 +649,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, cb: &Callbacks) {
         let show_status = show_status.clone();
         let list = list.clone();
         let display = d.display.clone();
-        let pending_trash_op = d.pending_trash_op.clone();
+        let trash = d.trash.clone();
         move |_| {
             if let Err(err) = repo.borrow_mut().abort() {
                 show_status(&format!("Abort failed: {err}"));
@@ -650,7 +658,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, cb: &Callbacks) {
             // The rewrite is rolled back, so drop any trash change it was waiting
             // on — leaving the trash as it was before the drop/restore. (The trash
             // was never optimistically changed, so nothing to repopulate.)
-            pending_trash_op.borrow_mut().take();
+            trash.borrow_mut().discard_staged();
             exit_conflict_mode();
             // `refresh` re-selects the aborted commit by change id and unconditionally
             // re-renders the pane (it drives the pane router itself), so the diff
@@ -779,6 +787,39 @@ mod tests {
             assert!(resolve[i].is_none(), "line {i} should have no resolve cue");
         }
         assert!(elision.iter().all(Option::is_none), "no elision here");
+    }
+
+    #[test]
+    fn edited_conflict_files_names_the_edited_files() {
+        let file = |path: &str| {
+            let full = format!("{}\n{CONFLICT}\n{}", "a\n".repeat(9), "z\n".repeat(9));
+            let snip = commedit_engine::diff::render_conflict_snippets(
+                &full,
+                &Default::default(),
+                CONFLICT_ELISION_LINE,
+            );
+            let view = ConflictFileView {
+                path: path.into(),
+                resolvable: true,
+                marker_len: 7,
+                full_text: full.clone(),
+                loaded: full,
+                exp: Default::default(),
+                pieces: snip.pieces,
+                gaps: Vec::new(),
+            };
+            (
+                format!("{}\n{}", conflict_header_line(path), snip.text),
+                view,
+            )
+        };
+        let (a, a_view) = file("a.c");
+        let (b, b_view) = file("b.c");
+        let view = [a_view, b_view];
+        let text = format!("{a}\n{b}");
+        assert!(edited_conflict_files(&text, &view).is_empty());
+        let edited = format!("{a}\n{}", b.replace("their\n", "mine\n"));
+        assert_eq!(edited_conflict_files(&edited, &view), vec!["b.c"]);
     }
 
     #[test]

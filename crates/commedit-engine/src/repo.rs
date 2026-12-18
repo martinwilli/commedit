@@ -200,6 +200,26 @@ pub struct BranchHead {
     pub is_editable: bool,
 }
 
+/// Where git HEAD stands against the branch a session edits, once git moved
+/// it outside commedit; see [`Repo::head_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadState {
+    /// Where [`Repo::sync_to_git_head`] follows it: on the branch, at the
+    /// session's tip or ahead of it. Also whenever the sync doesn't look (a
+    /// rewrite pending, an off-worktree session).
+    Followed,
+    /// Detached from the branch (its short name), as while a rebase or a
+    /// bisect runs. The sync refuses that until HEAD is back.
+    Detached(String),
+    /// On another branch (its short name), which the sync refuses. For a
+    /// session on a detached HEAD, any branch checked out is another one.
+    OtherBranch(String),
+    /// On the branch, but at a commit that doesn't descend from the session's
+    /// tip, as after an amend, a rebase or a reset. The sync imports that
+    /// like a fast-forward, though only a reopen catches up with it.
+    Rewritten,
+}
+
 impl Repo {
     /// Open the repository at `workspace_root`: spin up a fresh, throwaway jj
     /// workspace whose metadata lives in a temp dir (see [`Self::init_detached`]),
@@ -1394,7 +1414,8 @@ impl Repo {
     /// then, so the live HEAD is still the pre-rewrite tip jj already knows).
     /// Refuses a *branch switch*: a session is scoped to the one checked-out
     /// branch (only its ref is imported), so a different branch genuinely needs a
-    /// fresh [`Self::open`] rather than a catch-up import.
+    /// fresh [`Self::open`] rather than a catch-up import. A *rewrite* can't
+    /// be followed either, see [`Self::head_state`].
     pub fn sync_to_git_head(&mut self) -> Result<bool> {
         if self.is_pending() {
             return Ok(false);
@@ -1407,11 +1428,19 @@ impl Repo {
         }
         let live_branch = crate::transparency::head_branch(self.workspace.workspace_root());
         if live_branch != self.git_head_branch {
-            anyhow::bail!(
-                "the checked-out branch changed outside commedit (now {live_branch:?}, \
-                 was {:?}); reopen the repository to edit it",
-                self.git_head_branch
-            );
+            let was = self.git_head_branch.as_deref();
+            match (live_branch.as_deref(), was.map(short_branch)) {
+                (None, Some(was)) => anyhow::bail!(
+                    "HEAD was detached from branch '{was}' outside commedit, as a rebase or a \
+                     bisect does; retry once it is back on '{was}', or reopen the repository to \
+                     edit the detached HEAD"
+                ),
+                (now, _) => anyhow::bail!(
+                    "HEAD moved from {} to {} outside commedit; reopen the repository to edit it",
+                    head_name(was),
+                    head_name(now)
+                ),
+            }
         }
         let Some(live_head) = self.head_commit() else {
             return Ok(false); // detached HEAD: nothing branch-scoped to track
@@ -1430,6 +1459,40 @@ impl Repo {
         )?;
         self.import_git()?;
         Ok(true)
+    }
+
+    /// Where git HEAD went if git moved it outside commedit, and whether
+    /// [`Self::sync_to_git_head`] can follow it there. HEAD may have left the
+    /// session's branch (detached, or on another one), which the sync refuses,
+    /// or moved to a commit that doesn't descend from the session's tip, as
+    /// after an amend, a rebase or a reset. `@` and the session's view still
+    /// sit on the commits git dropped then, so only a reopen catches up with
+    /// that; the sync would import the move regardless.
+    pub fn head_state(&self) -> HeadState {
+        let root = self.workspace.workspace_root();
+        if self.is_pending() || !self.is_worktree_bound() {
+            return HeadState::Followed;
+        }
+        let live_branch = crate::transparency::head_branch(root);
+        if live_branch != self.git_head_branch {
+            return match live_branch {
+                Some(now) => HeadState::OtherBranch(short_branch(&now).to_string()),
+                None => HeadState::Detached(
+                    self.git_head_branch
+                        .as_deref()
+                        .map_or("", short_branch)
+                        .to_string(),
+                ),
+            };
+        }
+        let (Some(live_head), Some(tip)) = (self.head_commit(), self.exported_tip()) else {
+            return HeadState::Followed;
+        };
+        if live_head != tip && !crate::transparency::is_ancestor(root, &tip, &live_head) {
+            HeadState::Rewritten
+        } else {
+            HeadState::Followed
+        }
     }
 
     /// Absorb any out-of-band `git commit` made in a *sibling* worktree before its
@@ -1458,13 +1521,21 @@ impl Repo {
             // Structural guard: the worktree must still have *its* branch checked out.
             let live_branch = crate::transparency::head_branch(root);
             if live_branch.as_deref() != Some(view.branch.as_str()) {
-                anyhow::bail!(
-                    "the worktree at {} changed its checked-out branch outside commedit \
-                     (now {:?}, was {:?}); reopen the repository to edit it",
-                    root.display(),
-                    live_branch,
-                    view.branch
-                );
+                let was = short_branch(&view.branch);
+                match live_branch {
+                    None => anyhow::bail!(
+                        "the worktree at {} was detached from branch '{was}' outside commedit, \
+                         as a rebase or a bisect does; retry once it is back on '{was}', or \
+                         reopen the repository",
+                        root.display()
+                    ),
+                    now => anyhow::bail!(
+                        "the worktree at {} moved from branch '{was}' to {} outside commedit; \
+                         reopen the repository to edit it",
+                        root.display(),
+                        head_name(now.as_deref())
+                    ),
+                }
             }
             let short = view
                 .branch
@@ -1632,6 +1703,20 @@ pub(crate) fn catch_jj<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T
                 .unwrap_or_else(|| "unknown panic".to_string());
             anyhow::bail!("{what} failed inside jj-lib ({detail}); the repository may have divergent or conflicted history")
         }
+    }
+}
+
+/// A branch's short name, from its full ref name.
+fn short_branch(full: &str) -> &str {
+    full.strip_prefix("refs/heads/").unwrap_or(full)
+}
+
+/// Where HEAD is, for an error to say: on a branch (its full ref name), or
+/// detached.
+fn head_name(branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!("branch '{}'", short_branch(branch)),
+        None => "a detached HEAD".to_string(),
     }
 }
 

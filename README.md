@@ -172,6 +172,15 @@ an interactive-rebase session.
   uncommitted work from one window — Split and per-piece Save work on any of those
   nodes, not just the checked-out launch worktree's.
 
+- **Keeps up with git beside it** — a `git commit` you make in a terminal (or
+  a `git add`, `git stash` or `git checkout -- <file>`) shows up in the window a
+  moment later, with no reload: it watches the branches it shows and the index,
+  though not the worktree itself, so an edit in your editor shows up with your
+  next rewrite. A rewrite of the branch outside the window (an amend, a rebase
+  or a reset) can't be followed, nor can another branch you check out; the
+  status line then asks you to **Reload**. While a rebase or a bisect runs
+  with HEAD detached, the window just waits for it to come back.
+
 - **Review before you're done** — the toolbar's **Review** toggle flips the
   window into a read-only, full-window diff of every content change you've made
   this session: the repository now versus how it was when you opened it.
@@ -182,6 +191,28 @@ an interactive-rebase session.
   repository — commits, branch and working tree — back, or forward, to that
   snapshot; hovering one highlights the commit rows it touched. The bottom
   **Session start** entry undoes the whole session at once.
+
+- **Claude beside the history** — the header's **Claude** toggle opens a
+  terminal pane right of the editor and runs [Claude
+  Code](https://code.claude.com/) in the repository, working on this very
+  window's session through the commedit plugin (see below). Whatever the agent
+  rewrites lands live in the history list, shows up in **Edit history** marked
+  with a 🤖, and undoes like your own edits. It sees what you see, too: each
+  prompt carries the window's selection, the text you selected in the message
+  or the diff, and which edits you haven't saved. While you have unsaved edits,
+  the agent's rewrites are refused, telling it to ask you to save or discard
+  them first, so it never pulls the rug from under your work in progress. The
+  pane is off at every launch; turning it off only hides it (the session keeps
+  running), and **Compare** leaves it in place. Like the diff view, it draws in
+  GitHub's light colors, and runs Claude with its light theme whatever your
+  `/theme` says; a right click offers Copy and Paste, as do `Ctrl+Shift+C` and
+  `Ctrl+Shift+V`. The toggle stays greyed out until `claude` is on your `PATH`
+  and the commedit plugin is installed, enabled and recent enough, as an older
+  plugin would open a session of its own behind the window; its tooltip says
+  what's missing and how to fix it, and **Reload** checks again. Any other
+  terminal or agent harness can attach to the window as well: the window prints
+  `COMMEDIT_UI_SOCKET=…` on startup, and the commedit MCP server started with
+  that variable set drives the window's session instead of opening its own.
 
 - **Search the history** — the search box beside the Reload button (focus it with
   `Ctrl+F`) matches what you type against the commit subjects, highlighting the
@@ -254,18 +285,19 @@ dependencies installed first:
 - **libspelling** (GTK 4 spell-check library) for the message-field spell checker.
   It checks against your system's enchant dictionaries, so also install a dictionary
   for your language (e.g. `hunspell-en-us` or `aspell-en`) if you don't have one.
+- **VTE** for GTK 4 (≥ 0.76), the terminal widget of the Claude pane.
 
 Install the dependencies, then unpack the tarball and run it:
 
 ```sh
 # macOS (Apple Silicon)
-brew install git gtk4 gtksourceview5 libspelling
+brew install git gtk4 gtksourceview5 libspelling vte3
 tar -xzf commedit-macos-aarch64.tar.gz
 xattr -dr com.apple.quarantine commedit   # the binary is unsigned; clear Gatekeeper
 ./commedit /path/to/repo
 
 # Debian / Ubuntu (24.04+; 22.04 ships GTK 4.6, too old)
-sudo apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2
+sudo apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2 libvte-2.91-gtk4-0
 tar -xzf commedit-linux-x86_64.tar.gz   # or commedit-linux-aarch64.tar.gz on ARM64
 ./commedit /path/to/repo
 ```
@@ -274,9 +306,9 @@ The runtime library packages on other common distributions:
 
 | Distribution    | Install command                                                      |
 | --------------- | -------------------------------------------------------------------- |
-| Fedora          | `sudo dnf install git gtk4 gtksourceview5 libspelling`               |
-| Arch Linux      | `sudo pacman -S git gtk4 gtksourceview5 libspelling`                 |
-| openSUSE        | `sudo zypper install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2` |
+| Fedora          | `sudo dnf install git gtk4 gtksourceview5 libspelling vte291-gtk4`   |
+| Arch Linux      | `sudo pacman -S git gtk4 gtksourceview5 libspelling vte4`            |
+| openSUSE        | `sudo zypper install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2 libvte-2_91-0` |
 
 Drop the `commedit` binary somewhere on your `PATH` (e.g. `~/.local/bin` or
 `/usr/local/bin`) to launch it from anywhere. There is no Windows release.
@@ -284,9 +316,10 @@ Drop the `commedit` binary somewhere on your `PATH` (e.g. `~/.local/bin` or
 ## Building and running
 
 comm(ed)it is a Rust workspace; you need a Rust toolchain, `git` on your `PATH`,
-and the system GTK4, libsourceview5 and libspelling **development** libraries (e.g.
-`libgtk-4-dev`, `libgtksourceview-5-dev` and `libspelling-1-dev` on Debian/Ubuntu, or
-`gtk4-devel`, `gtksourceview5-devel` and `libspelling-devel` on Fedora).
+and the system GTK4, libsourceview5, libspelling and VTE (GTK 4) **development**
+libraries (e.g. `libgtk-4-dev`, `libgtksourceview-5-dev`, `libspelling-1-dev` and
+`libvte-2.91-gtk4-dev` on Debian/Ubuntu, or `gtk4-devel`, `gtksourceview5-devel`,
+`libspelling-devel` and `vte291-gtk4-devel` on Fedora).
 
 ```sh
 cargo build                 # build the workspace
@@ -391,8 +424,8 @@ lane — which you can fold into a commit, discard, edit, or commit, exactly lik
 the checked-out worktree's — and a rewrite that moves the branch re-materializes
 that worktree's files and index (its own uncommitted changes ride along), so
 editing it no longer desyncs the other checkout. A plain `git commit` you make in
-that worktree out of band is absorbed onto its branch on the next operation,
-rather than reappearing as a phantom uncommitted change. Its uncommitted changes
+that worktree out of band is absorbed onto its branch right away, rather than
+reappearing as a phantom uncommitted change. Its uncommitted changes
 can be **split** into separate pieces and committed one at a time, exactly like
 the checked-out worktree's; only the sub-hunk *partial-selection* commit (via the
 MCP server) remains a launch-worktree capability.

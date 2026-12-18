@@ -17,10 +17,11 @@ use crate::dto::{
     OpenSessionResp, ReloadRepoReq, ReloadResp, SessionSel, TimeTravelResp,
 };
 use crate::error::{internal, invalid};
-use crate::server::CommeditServer;
+use crate::host::{self, Access};
+use crate::server::{Backend, CommeditServer};
 use crate::session::{
-    ensure_not_pending, resolve_slot, resolve_worktree_target, session_id_for, sessions_view,
-    SessionSlot,
+    ensure_not_pending, resolve_slot, resolve_worktree_target, session_id_for, session_info,
+    sessions_view, SessionSlot,
 };
 use crate::wrapper::Yaml;
 
@@ -58,7 +59,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session, |repo, _| {
+        self.with_session_mut(req.session, |repo, _| {
             ensure_not_pending(repo)?;
             if !repo.can_undo() {
                 return Err(invalid(
@@ -77,7 +78,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session, |repo, _| {
+        self.with_session_mut(req.session, |repo, _| {
             ensure_not_pending(repo)?;
             if !repo.can_redo() {
                 return Err(invalid(
@@ -98,7 +99,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<JumpToOperationReq>,
     ) -> Result<Yaml<TimeTravelResp>, ErrorData> {
-        self.with_session(req.session.session.clone(), move |repo, _| {
+        self.with_session_mut(req.session.session.clone(), move |repo, _| {
             ensure_not_pending(repo)?;
             let max = repo.session_ops().len();
             if req.index > max {
@@ -118,14 +119,23 @@ impl CommeditServer {
         description = "List every editing session this server hosts (one per branch of the one repository it serves), with each session's id (its branch short-name), root, worktree-bound flag and branch tip. Start here to discover what's open — the launch session is already listed. Use a session's id as the `session` selector on the other tools."
     )]
     pub async fn list_sessions(&self) -> Result<Yaml<ListSessionsResp>, ErrorData> {
-        let sessions = self.sessions.clone();
-        tokio::task::spawn_blocking(move || {
-            Yaml(ListSessionsResp {
-                sessions: sessions_view(&sessions),
-            })
-        })
-        .await
-        .map_err(|e| ErrorData::internal_error(format!("worker task failed: {e}"), None))
+        let sessions = match &self.backend {
+            Backend::Registry(registry) => {
+                let registry = registry.clone();
+                tokio::task::spawn_blocking(move || sessions_view(&registry))
+                    .await
+                    .map_err(|e| {
+                        ErrorData::internal_error(format!("worker task failed: {e}"), None)
+                    })?
+            }
+            Backend::Hosted(host) => {
+                host::run(&**host, Access::Read, |repo, _| {
+                    Ok(vec![session_info(&session_id_for(repo), repo)])
+                })
+                .await?
+            }
+        };
+        Ok(Yaml(ListSessionsResp { sessions }))
     }
 
     #[tool(
@@ -135,7 +145,8 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<OpenSessionReq>,
     ) -> Result<Yaml<OpenSessionResp>, ErrorData> {
-        let sessions = self.sessions.clone();
+        let sessions =
+            self.registry("the user picks the branches it edits in the window's branch dropdown")?;
         tokio::task::spawn_blocking(move || {
             // The prospective id is the branch short-name; fail fast if already
             // open (and grab the repository root for the worktree lookup).
@@ -210,7 +221,7 @@ impl CommeditServer {
         &self,
         Parameters(req): Parameters<SessionSel>,
     ) -> Result<Yaml<CloseSessionResp>, ErrorData> {
-        let sessions = self.sessions.clone();
+        let sessions = self.registry("that session closes with the window")?;
         let id = req.session;
         tokio::task::spawn_blocking(move || {
             let slot = {
@@ -251,7 +262,9 @@ impl CommeditServer {
         // dropping it with the session state is safe. Skips the out-of-band
         // catch-up too — reopening from scratch is how reload handles a moved (or
         // switched) HEAD, so it must not be pre-empted by the catch-up.
-        let sessions = self.sessions.clone();
+        let sessions = self.registry(
+            "ask the user to press the window's Reload button to pick up out-of-band git changes",
+        )?;
         tokio::task::spawn_blocking(move || {
             let id = req.session.session.clone();
             let slot = {
@@ -300,8 +313,7 @@ impl CommeditServer {
             // Swap outside the registry lock so the old Repo's Drop (an index-cache
             // flush) doesn't hold up unrelated session lookups.
             *repo = fresh;
-            trash.entries.clear();
-            trash.staged = None;
+            trash.clear();
             Ok(Yaml(ReloadResp {
                 session: new_id,
                 head_sha: repo.head_commit_id().map(|id| id.hex()),

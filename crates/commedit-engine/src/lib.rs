@@ -22,6 +22,7 @@ pub mod split;
 pub mod squash;
 pub mod tabwidth;
 pub mod transparency;
+pub mod trash;
 pub mod tree;
 pub mod workcopy;
 

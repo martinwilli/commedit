@@ -3,8 +3,10 @@
 //! (`~/.config/commedit/window.conf`), read with `std::fs` — no serde, no
 //! GSettings schema. We remember the window size, its maximized state, the two
 //! paned divider positions (the commit-list width and the message-pane height),
-//! the text-size level and the columns of the message editor's and the diff
-//! view's rulers, and restore them on the next launch.
+//! the text-size level, the columns of the message editor's and the diff
+//! view's rulers and the width of the Claude pane, and restore them on the next
+//! launch. Whether the Claude pane was open is not kept: a launch never starts
+//! an agent by itself.
 //!
 //! We deliberately do **not** store the window *position*. GTK4 removed the
 //! position-setting APIs, and under Wayland a client cannot read or set its own
@@ -37,6 +39,8 @@ pub struct WindowState {
     pub ruler_column: u32,
     /// The diff view's ruler column, counted past the diff marker (see `ruler`).
     pub diff_ruler_column: u32,
+    /// The Claude pane's width (see `agent_pane`).
+    pub agent_width: i32,
 }
 
 impl Default for WindowState {
@@ -50,6 +54,7 @@ impl Default for WindowState {
             font_pct: crate::fontsize::DEFAULT_PCT,
             ruler_column: crate::ruler::MESSAGE_COLUMN,
             diff_ruler_column: crate::ruler::DIFF_COLUMN,
+            agent_width: crate::agent_pane::DEFAULT_WIDTH,
         }
     }
 }
@@ -95,6 +100,7 @@ impl WindowState {
                 "maximized" => s.maximized = value == "true",
                 "list_width" => set_positive(&mut s.list_width, value),
                 "message_height" => set_positive(&mut s.message_height, value),
+                "agent_width" => set_positive(&mut s.agent_width, value),
                 // A level we don't offer (a hand-edited file) is not rejected here:
                 // the dropdown maps anything unknown back to 100%.
                 "font_pct" => {
@@ -125,7 +131,7 @@ impl WindowState {
     fn to_text(&self) -> String {
         format!(
             "width={}\nheight={}\nmaximized={}\nlist_width={}\nmessage_height={}\nfont_pct={}\n\
-             ruler_column={}\ndiff_ruler_column={}\n",
+             ruler_column={}\ndiff_ruler_column={}\nagent_width={}\n",
             self.width,
             self.height,
             self.maximized,
@@ -134,6 +140,7 @@ impl WindowState {
             self.font_pct,
             self.ruler_column,
             self.diff_ruler_column,
+            self.agent_width,
         )
     }
 }
@@ -163,6 +170,7 @@ mod tests {
             font_pct: 150,
             ruler_column: 80,
             diff_ruler_column: 100,
+            agent_width: 700,
         };
         let back = WindowState::from_text(&s.to_text());
         assert_eq!(back.width, 1234);
@@ -173,6 +181,7 @@ mod tests {
         assert_eq!(back.font_pct, 150);
         assert_eq!(back.ruler_column, 80);
         assert_eq!(back.diff_ruler_column, 100);
+        assert_eq!(back.agent_width, 700);
     }
 
     #[test]
@@ -188,18 +197,21 @@ mod tests {
         assert_eq!(s.font_pct, d.font_pct);
         assert_eq!(s.ruler_column, d.ruler_column);
         assert_eq!(s.diff_ruler_column, d.diff_ruler_column);
+        assert_eq!(s.agent_width, d.agent_width);
     }
 
     #[test]
     fn garbage_and_non_positive_values_are_ignored() {
         let d = WindowState::default();
         let s = WindowState::from_text(
-            "width=oops\nheight=0\nlist_width=-5\nmessage_height=\nfont_pct=big\nnonsense\n=42\n",
+            "width=oops\nheight=0\nlist_width=-5\nmessage_height=\nfont_pct=big\nnonsense\n=42\n\
+             agent_width=0\n",
         );
         assert_eq!(s.width, d.width);
         assert_eq!(s.height, d.height);
         assert_eq!(s.list_width, d.list_width);
         assert_eq!(s.message_height, d.message_height);
+        assert_eq!(s.agent_width, d.agent_width);
     }
 
     #[test]

@@ -183,6 +183,26 @@ an interactive-rebase session.
   snapshot; hovering one highlights the commit rows it touched. The bottom
   **Session start** entry undoes the whole session at once.
 
+- **Claude beside the history** — the header's **Claude** toggle opens a
+  terminal pane right of the editor and runs [Claude
+  Code](https://code.claude.com/) in the repository, working on this very
+  window's session through the commedit plugin (see below). Whatever the agent
+  rewrites lands live in the history list, shows up in **Edit history** marked
+  with a 🤖, and undoes like your own edits. It sees what you see, too: each
+  prompt carries the window's selection, the text you selected in the message
+  or the diff, and which edits you haven't saved. While you have unsaved edits,
+  the agent's rewrites are refused, telling it to ask you to save or discard
+  them first, so it never pulls the rug from under your work in progress. The
+  pane is off at every launch; turning it off only hides it (the session keeps
+  running), and **Compare** leaves it in place. The toggle stays greyed out
+  until `claude` is on your `PATH` and the commedit plugin is installed,
+  enabled and recent enough, as an older plugin would open a session of its own
+  behind the window; its tooltip says what's missing and how to fix it, and
+  **Reload** checks again. Any other terminal or agent harness can attach to
+  the window as well: the window prints `COMMEDIT_UI_SOCKET=…` on startup, and
+  the commedit MCP server started with that variable set drives the window's
+  session instead of opening its own.
+
 - **Search the history** — the search box beside the Reload button (focus it with
   `Ctrl+F`) matches what you type against the commit subjects, highlighting the
   matched characters in the list and scrolling to the first hit as you go. It's a

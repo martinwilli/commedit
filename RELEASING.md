@@ -38,6 +38,12 @@ version from the tag name, while the three crates take theirs from `Cargo.toml`.
 Tag ahead of the bump and the release ships binaries that report the previous
 version: v0.11.0 did exactly that, and v0.11.1 exists only to correct it.
 
+**The window's plugin floor.** The GTK app's Claude toggle stays grey for a
+plugin older than `AGENT_PLUGIN_MIN` (`crates/commedit-gtk/src/agent_pane.rs`).
+A change to the protocol between the window and the plugin sets it to the
+release that ships the change; check that it isn't ahead of the version you're
+tagging, or no released plugin will ever light the toggle.
+
 ## What CI does
 
 `.github/workflows/release.yml`, on `refs/tags/v*`: one `build` job per target,

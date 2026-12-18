@@ -11,6 +11,8 @@ use rmcp::{ErrorData, ServiceExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
+use crate::dto::{UiContextResp, UiRefreshResp};
+use crate::error::invalid;
 use crate::server::CommeditServer;
 
 /// What a tool call's work may do to the session, so a host can gate it.
@@ -33,6 +35,9 @@ pub enum Access {
 /// session. Dropping it uncalled is a host bug, reported as an internal error.
 pub type SessionJob = Box<dyn FnOnce(Result<(&mut Repo, &mut Trash), ErrorData>) + Send>;
 
+/// Where a host's window answers a request about itself, once.
+pub type UiReply<T> = oneshot::Sender<Result<T, ErrorData>>;
+
 /// A host that owns one editing session and runs the tool work against it on
 /// its own terms (a GTK window on its main thread, in order). Lets a
 /// [`crate::server::CommeditServer`] built by `new_hosted` serve that session
@@ -41,6 +46,38 @@ pub trait SessionHost: Send + Sync + 'static {
     /// Queue `job`, to be called once the host can run it. Err only when the
     /// host is gone (the window closed), with `job` dropped uncalled.
     fn submit(&self, access: Access, job: SessionJob) -> Result<(), ErrorData>;
+
+    /// Queue a request for what the host's window shows (`ui_context`), with
+    /// the editor's whole text if `full`. Answered in order with the jobs. A
+    /// host without a window refuses.
+    fn ui_context(&self, full: bool, reply: UiReply<UiContextResp>) -> Result<(), ErrorData> {
+        let _ = (full, reply);
+        Err(no_window())
+    }
+
+    /// Queue an order for the host's window to catch up with the files on
+    /// disk and with git (`ui_refresh`). Answered in order with the jobs. A
+    /// host without a window refuses.
+    fn ui_refresh(&self, reply: UiReply<UiRefreshResp>) -> Result<(), ErrorData> {
+        let _ = reply;
+        Err(no_window())
+    }
+}
+
+/// The refusal of a host (or a standalone server) that has no window.
+pub(crate) fn no_window() -> ErrorData {
+    invalid("this server is not attached to a comm(ed)it window, so there is no window to ask")
+}
+
+/// Send a request to a host's window with `submit` and await its answer.
+pub(crate) async fn ask<T>(
+    submit: impl FnOnce(UiReply<T>) -> Result<(), ErrorData>,
+) -> Result<T, ErrorData> {
+    let (tx, rx) = oneshot::channel();
+    submit(tx)?;
+    rx.await.map_err(|_| {
+        ErrorData::internal_error("the comm(ed)it window dropped the request unanswered", None)
+    })?
 }
 
 /// Run `f` as a job on `host` and await its result: `f`'s own, or the host's

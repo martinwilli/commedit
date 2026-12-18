@@ -1346,6 +1346,158 @@ pub struct CloseSessionResp {
     pub sessions: Vec<SessionInfoDto>,
 }
 
+// ---------------------------------------------------------------------------
+// The window of a window-hosted server
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct UiContextReq {
+    /// Also return the whole text of the message editor and the diff pane,
+    /// unsaved edits included (`detail`). Default false.
+    #[serde(default)]
+    pub full: bool,
+}
+
+/// What the comm(ed)it window shows the user right now.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiContextResp {
+    /// The window's session: pass it as `session` on the other tools.
+    pub session: String,
+    /// The branches ticked in the window's branch dropdown, whose commits it
+    /// lists.
+    pub editable_branches: Vec<String>,
+    /// What the editor pane shows.
+    pub mode: UiMode,
+    /// The selected commits, newest first. Omitted when none is selected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<UiCommitDto>,
+    /// The uncommitted working-copy entry selected instead of a commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_copy: Option<UiWorkingCopyDto>,
+    /// Text the user selected in the commit message editor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_selection: Option<UiMessageSelectionDto>,
+    /// Text the user selected in the diff pane (or, in `review` mode, the
+    /// session diff).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_selection: Option<UiDiffSelectionDto>,
+    /// The user's unsaved edits. Every mutation is refused while there are
+    /// any: ask the user to Save or discard them first.
+    pub unsaved: UiUnsavedDto,
+    /// The editor's whole text, only with `full`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<UiDetailDto>,
+}
+
+/// What the window's editor pane shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    /// One commit's message and diff, editable (or nothing selected).
+    #[default]
+    Diff,
+    /// Uncommitted changes, to edit or commit.
+    WorkingCopy,
+    /// Several commits: their combined diff, read-only.
+    Multi,
+    /// A held conflicted rewrite being resolved.
+    Conflict,
+    /// The Compare page: everything this session changed, read-only.
+    Review,
+}
+
+/// A commit selected in the window.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiCommitDto {
+    /// Stable change id; address the commit by it.
+    pub change_id: String,
+    pub sha: String,
+    pub subject: String,
+}
+
+/// The working-copy entry selected in the window.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiWorkingCopyDto {
+    /// The branch whose worktree holds the changes.
+    pub branch: String,
+    /// The entry's change id, as working_copy_status lists it.
+    pub entry: String,
+}
+
+/// A text selection in the message editor.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiMessageSelectionDto {
+    /// The selected lines of the message, 1-based: `3` or `3-5`.
+    pub lines: String,
+    /// The selected text, cut after 4 KiB.
+    pub text: String,
+    /// The text was cut. Omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// A text selection in a diff.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiDiffSelectionDto {
+    /// The file the selection starts in.
+    pub file: String,
+    /// The old-side lines of that file the selection covers, 1-based: `10` or
+    /// `10-20`. Omitted when it covers none (only added lines).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_lines: Option<String>,
+    /// The new-side lines of that file the selection covers. Omitted when it
+    /// covers none (only removed lines).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_lines: Option<String>,
+    /// The selected diff text as shown, `+`/`-` markers included, cut after
+    /// 4 KiB.
+    pub text: String,
+    /// The text was cut. Omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// The user's unsaved edits in the window.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiUnsavedDto {
+    /// The commit message was edited (for a working-copy entry: a message
+    /// typed to commit it). Omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub message: bool,
+    /// The author or committer fields were edited. Omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub identity: bool,
+    /// The files whose content was edited in the diff (or conflict) pane.
+    /// Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+/// The editor's whole text, unsaved edits included.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiDetailDto {
+    /// The commit message editor's text.
+    pub message_text: String,
+    /// The diff pane's text (the session diff in `review` mode), cut after
+    /// 64 KiB.
+    pub diff_text: String,
+    /// The diff text was cut. Omitted when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// What a ui_refresh found.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct UiRefreshResp {
+    /// The session picked up something new: commits made with plain git, or
+    /// edits to the files on disk.
+    pub changed: bool,
+    /// The window holds unsaved edits, which showing the change would throw
+    /// away, so it shows it once the user saved or discarded them. Omitted
+    /// when false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub deferred: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,4 +5,5 @@ pub mod conflict;
 pub mod mutate;
 pub mod ops;
 pub mod read;
+pub mod ui;
 pub mod workcopy;

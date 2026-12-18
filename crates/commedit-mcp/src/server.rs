@@ -66,7 +66,8 @@ impl CommeditServer {
                 hosted_instructions(&session, worktree_bound)
             )
             .into(),
-            tool_router: Self::router(),
+            // Only a window has something to show and to catch up.
+            tool_router: Self::router() + Self::router_ui(),
         })
     }
 
@@ -178,7 +179,11 @@ as the window owns the session (the user reloads it with the window's Reload \
 button). A mutation is refused while the window holds unsaved edits; the \
 refusal names them, so ask the user to Save or Discard them, then retry. Prefer \
 commedit tools over `git rebase`, `git commit --amend` or `git reset`: history \
-rewritten behind the window's back forces the user to Reload it."
+rewritten behind the window's back forces the user to Reload it. ui_context tells \
+what the window shows: the selected commits, the text the user selected in the \
+message or diff, and their unsaved edits. After editing files on disk or running \
+plain git, call ui_refresh so the window catches up. (In Claude Code the commedit \
+plugin's hooks do both for you: the context arrives with every prompt.)"
     );
     if !worktree_bound {
         text.push_str(&format!(

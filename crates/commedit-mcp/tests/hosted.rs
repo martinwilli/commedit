@@ -2,7 +2,8 @@
 //! window serves its own: the tool work travels to the host's thread as jobs.
 //! A mutation lands; a write is refused while the host has unsaved edits but a
 //! read (and a dry run) is not; a foreign session id and the lifecycle tools
-//! are refused; the instructions name the window's session.
+//! are refused; the instructions name the window's session. Only a hosted
+//! server has the window tools: what it shows, and catching it up.
 
 mod common;
 
@@ -13,6 +14,7 @@ use commedit_engine::index_cache::IndexCache;
 use commedit_engine::repo::Repo;
 use commedit_mcp::dto::{
     AbsorbWorkingCopyReq, EditMessageReq, ListHistoryReq, OpenSessionReq, ReloadRepoReq,
+    UiContextReq,
 };
 use commedit_mcp::server::CommeditServer;
 use common::{expect_err, git, git_log_subjects, init_repo, open_server, sel, TestHost, UNSAVED};
@@ -202,4 +204,80 @@ async fn the_instructions_name_the_window_session() {
     // A standalone server says nothing about a window.
     let text = open_server(dir).get_info().instructions.unwrap_or_default();
     assert!(!text.contains("Window session"));
+}
+
+#[tokio::test]
+async fn the_window_tells_what_it_shows() {
+    let tmp = two_commit_repo();
+    let dir = tmp.path();
+    let (server, host) = hosted(dir).await;
+    assert!(server.get_tool("ui_context").is_some());
+    assert!(server.get_tool("ui_refresh").is_some());
+
+    let shown = server
+        .ui_context(Parameters(UiContextReq::default()))
+        .await
+        .expect("ui_context")
+        .0;
+    assert_eq!(shown.session, "main");
+    assert_eq!(shown.editable_branches, vec!["main"]);
+    assert_eq!(shown.selected.len(), 1);
+    assert_eq!(shown.selected[0].subject, "B");
+    assert!(shown.detail.is_none());
+    assert!(!shown.unsaved.message);
+
+    // Unsaved edits are reported, and full adds the editor's text.
+    host.set_dirty(true);
+    let shown = server
+        .ui_context(Parameters(UiContextReq { full: true }))
+        .await
+        .expect("ui_context")
+        .0;
+    assert!(shown.unsaved.message);
+    assert_eq!(shown.detail.expect("full").message_text, "B\n");
+}
+
+#[tokio::test]
+async fn the_window_catches_up_with_git_and_disk() {
+    let tmp = two_commit_repo();
+    let dir = tmp.path();
+    let (server, _host) = hosted(dir).await;
+
+    let refreshed = server.ui_refresh().await.expect("ui_refresh").0;
+    assert!(
+        !refreshed.changed,
+        "nothing happened behind the window's back"
+    );
+
+    // A commit made with plain git, then an edit on disk.
+    std::fs::write(dir.join("g.txt"), "g\n").unwrap();
+    git(dir, &["add", "g.txt"]);
+    git(dir, &["commit", "-q", "-m", "C"]);
+    std::fs::write(dir.join("f.txt"), "a1\nXA\na2\nb1\nBBB\nb2\n").unwrap();
+    let refreshed = server.ui_refresh().await.expect("ui_refresh").0;
+    assert!(refreshed.changed);
+    assert!(!refreshed.deferred);
+    let shown = server
+        .ui_context(Parameters(UiContextReq::default()))
+        .await
+        .expect("ui_context")
+        .0;
+    assert_eq!(shown.selected[0].subject, "C");
+
+    assert!(!server.ui_refresh().await.expect("ui_refresh").0.changed);
+}
+
+#[tokio::test]
+async fn a_standalone_server_has_no_window() {
+    let tmp = two_commit_repo();
+    let server = open_server(tmp.path());
+    assert!(server.get_tool("ui_context").is_none());
+    assert!(server.get_tool("ui_refresh").is_none());
+
+    let err = expect_err(server.ui_context(Parameters(UiContextReq::default())).await);
+    assert!(
+        err.message.contains("not attached"),
+        "message: {}",
+        err.message
+    );
 }

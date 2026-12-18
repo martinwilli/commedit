@@ -1348,6 +1348,23 @@ pub struct CloseSessionResp {
 
 // ---------------------------------------------------------------------------
 // The window of a window-hosted server
+//
+// The responses deserialize too: the hook clients read them back.
+
+/// Read a text the YAML wrapper may have unfolded into a sequence of its lines
+/// (see `wrapper.rs`), joining them again.
+fn text_or_lines<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        Whole(String),
+        Lines(Vec<String>),
+    }
+    Ok(match Text::deserialize(de)? {
+        Text::Whole(text) => text,
+        Text::Lines(lines) => lines.join("\n"),
+    })
+}
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct UiContextReq {
@@ -1358,7 +1375,8 @@ pub struct UiContextReq {
 }
 
 /// What the comm(ed)it window shows the user right now.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiContextResp {
     /// The window's session: pass it as `session` on the other tools.
     pub session: String,
@@ -1389,7 +1407,7 @@ pub struct UiContextResp {
 }
 
 /// What the window's editor pane shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UiMode {
     /// One commit's message and diff, editable (or nothing selected).
@@ -1406,7 +1424,8 @@ pub enum UiMode {
 }
 
 /// A commit selected in the window.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiCommitDto {
     /// Stable change id; address the commit by it.
     pub change_id: String,
@@ -1415,7 +1434,8 @@ pub struct UiCommitDto {
 }
 
 /// The working-copy entry selected in the window.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiWorkingCopyDto {
     /// The branch whose worktree holds the changes.
     pub branch: String,
@@ -1424,11 +1444,14 @@ pub struct UiWorkingCopyDto {
 }
 
 /// A text selection in the message editor.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiMessageSelectionDto {
     /// The selected lines of the message, 1-based: `3` or `3-5`.
     pub lines: String,
     /// The selected text, cut after 4 KiB.
+    #[serde(deserialize_with = "text_or_lines")]
+    #[schemars(with = "String")]
     pub text: String,
     /// The text was cut. Omitted when false.
     #[serde(skip_serializing_if = "is_false")]
@@ -1436,7 +1459,8 @@ pub struct UiMessageSelectionDto {
 }
 
 /// A text selection in a diff.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiDiffSelectionDto {
     /// The file the selection starts in.
     pub file: String,
@@ -1450,6 +1474,8 @@ pub struct UiDiffSelectionDto {
     pub new_lines: Option<String>,
     /// The selected diff text as shown, `+`/`-` markers included, cut after
     /// 4 KiB.
+    #[serde(deserialize_with = "text_or_lines")]
+    #[schemars(with = "String")]
     pub text: String,
     /// The text was cut. Omitted when false.
     #[serde(skip_serializing_if = "is_false")]
@@ -1457,7 +1483,8 @@ pub struct UiDiffSelectionDto {
 }
 
 /// The user's unsaved edits in the window.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiUnsavedDto {
     /// The commit message was edited (for a working-copy entry: a message
     /// typed to commit it). Omitted when false.
@@ -1473,12 +1500,17 @@ pub struct UiUnsavedDto {
 }
 
 /// The editor's whole text, unsaved edits included.
-#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct UiDetailDto {
     /// The commit message editor's text.
+    #[serde(deserialize_with = "text_or_lines")]
+    #[schemars(with = "String")]
     pub message_text: String,
     /// The diff pane's text (the session diff in `review` mode), cut after
     /// 64 KiB.
+    #[serde(deserialize_with = "text_or_lines")]
+    #[schemars(with = "String")]
     pub diff_text: String,
     /// The diff text was cut. Omitted when false.
     #[serde(skip_serializing_if = "is_false")]

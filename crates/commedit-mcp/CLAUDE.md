@@ -5,13 +5,14 @@ so tool handlers are integration-tested directly (`tests/*.rs`). Depends on
 `commedit-engine`, `rmcp`, `serde_yaml`. The repository logic lives in the engine
 (see `crates/commedit-engine/CLAUDE.md`); this crate is the agent-facing surface,
 which is a **superset of the GTK app**. What only the binary needs (its logging,
-the stdio transport and `proxy.rs`) sits behind the default `cli` feature,
-which the bin and the proxy's tests require; the GTK app links the lib with
-`default-features = false`.
+the stdio transport, `proxy.rs` and `hook.rs` with rmcp's client side) sits
+behind the default `cli` feature, which the bin and the tests of those two
+require; the GTK app links the lib with `default-features = false`.
 
 ```sh
 cargo run -p commedit-mcp -- /path/to/repo   # MCP server on stdio (defaults to ".")
 COMMEDIT_UI_SOCKET=$XDG_RUNTIME_DIR/commedit/<pid>.sock cargo run -p commedit-mcp   # proxy to a window
+COMMEDIT_UI_SOCKET=… cargo run -p commedit-mcp -- --ui-context   # hook client: print the window's context
 ```
 
 ## Multi-tenant sessions (`session.rs`, `server.rs`)
@@ -34,6 +35,7 @@ A comm(ed)it window serves its *own* session to agents, so their edits land live
 - **Window tools** (`tools/ui.rs`, `router_ui`, routed only by `new_hosted`). `ui_context` reports what the window shows (`UiContextResp`: session, editable branches, `mode`, the selected commits or working-copy entry, the text selected in the message editor or a diff with its file and line ranges, the unsaved edits, and with `full` the editor's whole text); `ui_refresh` has the window catch up with the files on disk and with git (`UiRefreshResp { changed, deferred }`). Both go to the host as `SessionHost::ui_context` / `ui_refresh`, answered over a `UiReply` oneshot in order with the jobs; the defaults refuse, for a host without a window. The window builds the DTOs itself, so their caps (4 KiB of selected text, 64 KiB of `detail`) are its to honour.
 - **The socket.** `host::serve_socket(listener, host)` accepts on a `UnixListener` and serves each connection in a task of its own (`new_hosted` waits on the host, which must not stall the next accept). The agent, its subagents and hook clients all funnel into the host's one queue, so they serialize. The GTK side is `crates/commedit-gtk/src/agent_host.rs`.
 - **Proxy mode.** With `COMMEDIT_UI_SOCKET` set (non-empty), `main` opens no session: `proxy::run(socket, stdin, stdout)` pipes stdio to the window's socket until the window closes the connection (after the client hung up, or because the window went away), ignoring the path/branch arguments. An unreachable socket is an error (exit 1), never a fallback to a standalone session, which would silently fork a second session behind the window. This is how the installed plugin reaches a window with no extra configuration.
+- **Hook clients** (`hook.rs`). `commedit-mcp --ui-context` / `--ui-refresh` (checked in `main` before the proxy, as the env var is set for them too) connect to `$COMMEDIT_UI_SOCKET` as an rmcp client (its `client` feature, which `cli` turns on), call `ui_context` / `ui_refresh`, and print `hook::compact`'s one-line block of the context (≤ 1 KiB: session, selection, selected text, unsaved edits) or nothing. They exit 0 silently whatever happens (no env var, a dead socket, a refusal, `hook::TIMEOUT` of 2 s passing), and set up no logging, so a stray hook never gets in the way of a prompt. To read the YAML back, the `Ui*` response DTOs deserialize too, rejoining a text the wrapper unfolded into lines (`text_or_lines`). The plugin's hooks (`plugin/hooks/`) run them for Claude Code.
 
 ## DTO boundary & tools
 
@@ -44,7 +46,7 @@ A comm(ed)it window serves its *own* session to agents, so their edits land live
 
 ## Tests
 
-`tests/*.rs` exercise the tool handlers directly (lib, not over stdio), with scratch repos via `tests/common/mod.rs`. Each file is its own binary (`cargo test --test <name>`): e.g. `tests/handlers.rs`, `tests/sessions.rs`, `tests/workcopy.rs`, `tests/conflict_loop.rs`, `tests/retarget.rs`, `tests/off_worktree.rs`, and the cross-session `tests/refrace_repro.rs` race guard. `tests/hosted.rs` drives a hosted server over `common::TestHost` (a Repo on a thread of its own, standing in for the window, whose window shows the branch tip selected and catches up like the real one), and `tests/proxy.rs` runs `proxy::run` against such a host behind `serve_socket` on a temp socket, speaking raw JSON-RPC.
+`tests/*.rs` exercise the tool handlers directly (lib, not over stdio), with scratch repos via `tests/common/mod.rs`. Each file is its own binary (`cargo test --test <name>`): e.g. `tests/handlers.rs`, `tests/sessions.rs`, `tests/workcopy.rs`, `tests/conflict_loop.rs`, `tests/retarget.rs`, `tests/off_worktree.rs`, and the cross-session `tests/refrace_repro.rs` race guard. `tests/hosted.rs` drives a hosted server over `common::TestHost` (a Repo on a thread of its own, standing in for the window, whose window shows the branch tip selected and catches up like the real one), `tests/proxy.rs` runs `proxy::run` against such a host behind `serve_socket` on a temp socket, speaking raw JSON-RPC, and `tests/hooks.rs` runs the hook clients (the lib functions and the binary) against one, a dead socket and one that never answers.
 
 ## See also
 

@@ -8,6 +8,8 @@
 pub mod convert;
 pub mod dto;
 pub mod error;
+#[cfg(feature = "cli")]
+pub mod hook;
 pub mod host;
 #[cfg(feature = "cli")]
 pub mod proxy;

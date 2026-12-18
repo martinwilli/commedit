@@ -8,6 +8,10 @@
 //! so the same claude session is back when it comes on again. Once claude
 //! exits, an overlay offers to restart it.
 //!
+//! The terminal draws in GitHub's light colors, like the diff view, and claude
+//! runs with its light theme whatever the user picked, as commedit has no dark
+//! mode to follow.
+//!
 //! The pane sits outside the content stack, in a Paned of its own beside it,
 //! so the Compare page replaces the editor without hiding the agent mid-chat.
 //! Only its width is remembered (`window_state`), never whether it was open.
@@ -28,7 +32,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gtk::prelude::*;
-use gtk::{gio, glib, Align, Orientation};
+use gtk::{gdk, gio, glib, Align, Orientation};
 use vte4::prelude::*;
 
 /// The pane's width on a fresh install, around 60 columns, where Claude
@@ -53,6 +57,23 @@ const READY_TOOLTIP: &str =
 
 /// How long `claude plugin list` may take before the probe gives up.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Settings claude runs with on top of the user's own: its light theme, as
+/// the terminal is light like the diff view, and a dark theme's colors are
+/// meant for a dark background.
+const CLAUDE_SETTINGS: &str = r#"{"theme":"light"}"#;
+
+/// The terminal's text and background, GitHub's light palette (Primer
+/// primitives 7) like the diff view's (see `highlight`).
+const FOREGROUND: &str = "#24292f";
+const BACKGROUND: &str = "#ffffff";
+
+/// The 16 ANSI colors of the same palette: black, red, green, yellow, blue,
+/// magenta, cyan and white, then their bright variants.
+const PALETTE: [&str; 16] = [
+    "#24292f", "#cf222e", "#116329", "#4d2d00", "#0969da", "#8250df", "#1b7c83", "#6e7781",
+    "#57606a", "#a40e26", "#1a7f37", "#633c01", "#218bff", "#a475f9", "#3192aa", "#8c959f",
+];
 
 /// Where the terminal runs claude.
 struct Launch {
@@ -112,6 +133,13 @@ impl AgentPane {
         terminal.set_hexpand(true);
         terminal.set_vexpand(true);
         terminal.set_scrollback_lines(10_000);
+        let rgba = |hex| gdk::RGBA::parse(hex).expect("valid colour");
+        let palette = PALETTE.map(rgba);
+        terminal.set_colors(
+            Some(&rgba(FOREGROUND)),
+            Some(&rgba(BACKGROUND)),
+            &palette.each_ref(),
+        );
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&terminal)
@@ -335,7 +363,11 @@ impl AgentPane {
                 return;
             }
         };
-        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let argv: Vec<&str> = argv
+            .iter()
+            .map(String::as_str)
+            .chain(["--settings", CLAUDE_SETTINGS])
+            .collect();
         let Some(workdir) = launch.workdir.to_str() else {
             self.show_ended("Can't start claude in a directory whose name isn't UTF-8.");
             return;

@@ -203,14 +203,15 @@ an interactive-rebase session.
   the agent's rewrites are refused, telling it to ask you to save or discard
   them first, so it never pulls the rug from under your work in progress. The
   pane is off at every launch; turning it off only hides it (the session keeps
-  running), and **Compare** leaves it in place. The toggle stays greyed out
-  until `claude` is on your `PATH` and the commedit plugin is installed,
-  enabled and recent enough, as an older plugin would open a session of its own
-  behind the window; its tooltip says what's missing and how to fix it, and
-  **Reload** checks again. Any other terminal or agent harness can attach to
-  the window as well: the window prints `COMMEDIT_UI_SOCKET=…` on startup, and
-  the commedit MCP server started with that variable set drives the window's
-  session instead of opening its own.
+  running), and **Compare** leaves it in place. Like the diff view, it draws in
+  GitHub's light colors, and runs Claude with its light theme whatever your
+  `/theme` says. The toggle stays greyed out until `claude` is on your `PATH`
+  and the commedit plugin is installed, enabled and recent enough, as an older
+  plugin would open a session of its own behind the window; its tooltip says
+  what's missing and how to fix it, and **Reload** checks again. Any other
+  terminal or agent harness can attach to the window as well: the window prints
+  `COMMEDIT_UI_SOCKET=…` on startup, and the commedit MCP server started with
+  that variable set drives the window's session instead of opening its own.
 
 - **Search the history** — the search box beside the Reload button (focus it with
   `Ctrl+F`) matches what you type against the commit subjects, highlighting the

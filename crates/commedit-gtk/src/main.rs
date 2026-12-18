@@ -3804,6 +3804,10 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         }
     });
 
+    // The ids of the operations agents recorded through the window's socket
+    // (see `agent_host`), which the Edit history dropdown marks with a robot.
+    let agent_ops: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+
     // "Edit history" (top-right header button): open a dropdown of this session's
     // snapshots — every recorded edit, newest first, plus the session-start floor
     // — and let the user travel the repository back (or forward) to any of them.
@@ -3813,6 +3817,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // entry highlights the history row(s) that operation touched.
     history_button.connect_clicked({
         let repo = repo.clone();
+        let agent_ops = agent_ops.clone();
         let exit_conflict_mode = exit_conflict_mode.clone();
         let enter_conflict_mode = enter_conflict_mode.clone();
         let refresh = refresh.clone();
@@ -3837,8 +3842,14 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             {
                 let r = repo.borrow();
                 cursor = r.op_cursor();
+                let agent_ops = agent_ops.borrow();
                 for (i, entry) in r.session_ops().iter().enumerate().rev() {
-                    entries.push((i + 1, entry.label().to_string(), entry.affected().to_vec()));
+                    let label = if agent_ops.contains(&entry.id()) {
+                        format!("\u{1F916} {}", entry.label())
+                    } else {
+                        entry.label().to_string()
+                    };
+                    entries.push((i + 1, label, entry.affected().to_vec()));
                 }
                 floor_subtitle = r
                     .session_start_head_hex()
@@ -4784,6 +4795,31 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     if compare_button.is_active() {
                         render_compare();
                     }
+                })
+            },
+            agent_ops: agent_ops.clone(),
+            // Point at the rows an agent's edit touched, as hovering its Edit
+            // history entry would.
+            flash: {
+                let list = list.clone();
+                let commits = commits.clone();
+                let commit_rows = commit_rows.clone();
+                let flash_gen = Rc::new(Cell::new(0u64));
+                Rc::new(move |changes: &[String]| {
+                    clear_highlight(&list);
+                    highlight_affected(&list, &commit_rows.borrow(), &commits.borrow(), changes);
+                    let mine = flash_gen.get().wrapping_add(1);
+                    flash_gen.set(mine);
+                    let list = list.clone();
+                    let flash_gen = flash_gen.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(1500),
+                        move || {
+                            if flash_gen.get() == mine {
+                                clear_highlight(&list);
+                            }
+                        },
+                    );
                 })
             },
         },

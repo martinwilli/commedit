@@ -13,6 +13,7 @@
 //! unsaved edits make that wait for a later job.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -71,17 +72,32 @@ pub(crate) struct WindowSession {
     pub(crate) unsaved: Rc<dyn Fn() -> DirtyParts>,
     /// Bring the window up to date with a session a job changed.
     pub(crate) catch_up: Rc<dyn Fn()>,
+    /// The ids of the operations agents recorded, for Edit history to mark.
+    pub(crate) agent_ops: Rc<RefCell<HashSet<String>>>,
+    /// Briefly highlight the rows of the given change ids, once caught up.
+    pub(crate) flash: FlashRows,
+}
+
+/// Highlights the history rows of some change ids for a moment.
+pub(crate) type FlashRows = Rc<dyn Fn(&[String])>;
+
+/// What a job did to the session.
+#[derive(Default)]
+struct Ran {
+    /// Whether the session changed at all.
+    changed: bool,
+    /// The change ids the operations it recorded touched.
+    touched: Vec<String>,
 }
 
 impl WindowSession {
     /// Run `job`, unless it is a write the user's unsaved edits refuse.
-    /// Returns whether the session changed.
-    fn run(&self, access: Access, job: SessionJob) -> bool {
+    fn run(&self, access: Access, job: SessionJob) -> Ran {
         if access == Access::Write {
             let unsaved = (self.unsaved)();
             if !unsaved.is_clean() {
                 job(Err(invalid(refusal(&unsaved))));
-                return false;
+                return Ran::default();
             }
         }
         // Every change to the session is a jj operation: a rewrite, a
@@ -94,6 +110,13 @@ impl WindowSession {
             )
         };
         let before = mark(&self.repo.borrow());
+        let known: HashSet<String> = self
+            .repo
+            .borrow()
+            .session_ops()
+            .iter()
+            .map(|op| op.id())
+            .collect();
         let ran = {
             let mut repo = self.repo.borrow_mut();
             let mut trash = self.trash.borrow_mut();
@@ -106,7 +129,17 @@ impl WindowSession {
         if ran.is_err() {
             eprintln!("commedit: an agent's request panicked");
         }
-        mark(&self.repo.borrow()) != before
+        let mut touched = Vec::new();
+        for op in self.repo.borrow().session_ops() {
+            if !known.contains(&op.id()) {
+                self.agent_ops.borrow_mut().insert(op.id());
+                touched.extend_from_slice(op.affected());
+            }
+        }
+        Ran {
+            changed: mark(&self.repo.borrow()) != before,
+            touched,
+        }
     }
 }
 
@@ -144,10 +177,14 @@ async fn run_jobs(
         if stopped.get() {
             break;
         }
-        behind |= window.run(access, job);
+        let ran = window.run(access, job);
+        behind |= ran.changed;
         if behind && (window.unsaved)().is_clean() {
             (window.catch_up)();
             behind = false;
+        }
+        if !ran.touched.is_empty() {
+            (window.flash)(&ran.touched);
         }
     }
 }
@@ -430,8 +467,8 @@ mod tests {
 
     /// The window side end to end, minus the widgets: jobs run on the thread
     /// iterating the main context, a write waits out a gesture and is refused
-    /// while dirty, the window catches up after one, and dropping the socket
-    /// stops it all and removes the file.
+    /// while dirty, the window catches up after one and marks its operation,
+    /// and dropping the socket stops it all and removes the file.
     #[test]
     fn a_window_serves_its_session_until_dropped() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -449,6 +486,8 @@ mod tests {
         let busy = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
         let catch_ups = Rc::new(Cell::new(0));
+        let agent_ops = Rc::new(RefCell::new(HashSet::new()));
+        let flashed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let window = WindowSession {
             repo: repo.clone(),
             trash: Rc::new(RefCell::new(Trash::new())),
@@ -466,6 +505,11 @@ mod tests {
             catch_up: {
                 let catch_ups = catch_ups.clone();
                 Rc::new(move || catch_ups.set(catch_ups.get() + 1))
+            },
+            agent_ops: agent_ops.clone(),
+            flash: {
+                let flashed = flashed.clone();
+                Rc::new(move |changes: &[String]| flashed.borrow_mut().extend_from_slice(changes))
             },
         };
 
@@ -500,6 +544,11 @@ mod tests {
                 }
                 client.join().unwrap();
                 assert_eq!(catch_ups.get(), 1);
+                // The reword is the agent's, and its commit is pointed at.
+                let ops = repo.borrow().session_ops().to_vec();
+                assert_eq!(ops.len(), 1);
+                assert!(agent_ops.borrow().contains(&ops[0].id()));
+                assert_eq!(*flashed.borrow(), ops[0].affected());
 
                 let path = socket.path().to_path_buf();
                 drop(socket);

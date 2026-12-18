@@ -15,6 +15,7 @@ use commedit_engine::conflict::SaveOutcome;
 use commedit_engine::history::{CommitInfo, ReorderMove, ReorderSetMove};
 use commedit_engine::repo::Repo;
 use commedit_engine::squash::{parse_squash_mode, SquashMode};
+use commedit_engine::trash::{TrashEntry, TrashOp};
 use commedit_engine::workcopy::WcTarget;
 use commedit_engine::CommitId;
 use gtk::prelude::*;
@@ -28,7 +29,7 @@ use crate::lanebranch::{BranchTip, LaneBranches};
 use crate::rows::{lane_color, populate_trash};
 use crate::state::{
     row_commit_gap, row_commit_index, Callbacks, Data, DisplayRow, DragOrigin, DragState, HunkDrag,
-    HunkSource, PendingTrashOp, PostDrag, Widgets,
+    HunkSource, PostDrag, Widgets,
 };
 
 /// Build the lane→branch map for the currently displayed `commits` from the
@@ -252,9 +253,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
     // Commit index → display-row index, for placing planner results (squash
     // recommendations, blame hint) on the right rows now that `@` nodes shift them.
     let commit_rows = d.commit_rows.clone();
-    let trashed = d.trashed.clone();
-    let trashed_origin = d.trashed_origin.clone();
-    let pending_trash_op = d.pending_trash_op.clone();
+    let trash = d.trash.clone();
     let selected_change = d.selected_change.clone();
     let selected_changes = d.selected_changes.clone();
     let drag_origin = drag.drag_origin.clone();
@@ -328,7 +327,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
         let drag_from = drag_from.clone();
         let drag_set = drag_set.clone();
         let drag_origin = drag_origin.clone();
-        let trashed = trashed.clone();
+        let trash = trash.clone();
         let foreign_drag = foreign_drag.clone();
         let foreign_sha = foreign_sha.clone();
         Rc::new(move |y: f64| {
@@ -416,13 +415,13 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             }
                         }
                     }
-                    DragOrigin::Trash => trashed.borrow().get(from).is_some_and(|info| {
+                    DragOrigin::Trash => trash.borrow().entries().get(from).is_some_and(|e| {
                         !repo
                             .borrow()
                             .plan_restore_candidates(
                                 &commits.borrow(),
                                 &graph.borrow(),
-                                info,
+                                &e.info,
                                 to_ci,
                             )
                             .is_empty()
@@ -473,7 +472,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
         let drag_origin = drag_origin.clone();
         let drag_hunk = drag_hunk.clone();
         let drop_onto = drop_onto.clone();
-        let trashed = trashed.clone();
+        let trash = trash.clone();
         // `di` is a *display* row index (the hovered row); `drop_onto` stores it.
         Rc::new(move |di: usize| {
             if drop_onto.get() == Some(di) {
@@ -527,9 +526,9 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             })
                         }
                     }
-                    DragOrigin::Trash => trashed.borrow().get(from).is_some_and(|info| {
+                    DragOrigin::Trash => trash.borrow().entries().get(from).is_some_and(|e| {
                         repo.borrow()
-                            .plan_squash_restore(&commits.borrow(), info, ci)
+                            .plan_squash_restore(&commits.borrow(), &e.info, ci)
                             .is_some()
                     }),
                     DragOrigin::WorkingCopy => {
@@ -886,8 +885,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
         let drop_onto = drop_onto.clone();
         let list = list.clone();
         let drag_origin = drag_origin.clone();
-        let trashed = trashed.clone();
-        let pending_trash_op = pending_trash_op.clone();
+        let trash = trash.clone();
         let trash_list = trash_list.clone();
         let trash_scroll = trash_scroll.clone();
         let on_restore = on_restore.clone();
@@ -1416,7 +1414,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                     let show_status = show_status.clone();
                     let enter_conflict_mode = enter_conflict_mode.clone();
                     let selected_change = selected_change.clone();
-                    let trashed = trashed.clone();
+                    let trash = trash.clone();
                     let trash_list = trash_list.clone();
                     let trash_scroll = trash_scroll.clone();
                     let on_restore = on_restore.clone();
@@ -1427,7 +1425,12 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                         let Some(onto_ci) = row_commit_index(&display.borrow(), onto) else {
                             return;
                         };
-                        let Some(info) = trashed.borrow().get(from as usize).cloned() else {
+                        let Some(info) = trash
+                            .borrow()
+                            .entries()
+                            .get(from as usize)
+                            .map(|e| e.info.clone())
+                        else {
                             return;
                         };
                         let plan =
@@ -1437,7 +1440,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             return;
                         };
                         let subject = info.subject.clone();
-                        let change_hex = info.change_id_hex();
+                        let trashed_id = info.id.clone();
                         // After the squash, select the drop target: its change id is
                         // stable across the rewrite, the squashed-in source's is gone.
                         let dest_change = commits.borrow()[onto_ci].change_id_hex();
@@ -1449,43 +1452,35 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             let show_status = show_status.clone();
                             let enter_conflict_mode = enter_conflict_mode.clone();
                             let selected_change = selected_change.clone();
-                            let trashed = trashed.clone();
+                            let trash = trash.clone();
                             let trash_list = trash_list.clone();
                             let trash_scroll = trash_scroll.clone();
                             let on_restore = on_restore.clone();
                             Rc::new(move |mode| {
-                                let outcome = repo
-                                    .borrow_mut()
-                                    .squash_restore_into(&source, &dest, mode, None);
-                                // On success (Clean or pending Conflicts) the
-                                // changes now live in the target, so forget the
-                                // trashed commit — match by change id, since the
-                                // popover may have let the trash drift.
+                                // The changes now live in the target, so the
+                                // trashed commit leaves the trash once the squash
+                                // settles clean (matched by id, since the popover
+                                // may have let the trash rows drift).
+                                let outcome = trash.borrow_mut().run_staged(
+                                    TrashOp::Remove(trashed_id.clone()),
+                                    || {
+                                        repo.borrow_mut()
+                                            .squash_restore_into(&source, &dest, mode, None)
+                                    },
+                                );
                                 match outcome {
                                     Ok(SaveOutcome::Clean) => {
-                                        trashed
-                                            .borrow_mut()
-                                            .retain(|c| c.change_id_hex() != change_hex);
                                         populate_trash(
                                             &trash_list,
                                             &trash_scroll,
-                                            &trashed.borrow(),
+                                            &trash.borrow(),
                                             on_restore.as_ref(),
                                         );
                                         *selected_change.borrow_mut() = Some(dest_change.clone());
                                         refresh();
                                     }
                                     Ok(SaveOutcome::Conflicts { commits }) => {
-                                        trashed
-                                            .borrow_mut()
-                                            .retain(|c| c.change_id_hex() != change_hex);
-                                        populate_trash(
-                                            &trash_list,
-                                            &trash_scroll,
-                                            &trashed.borrow(),
-                                            on_restore.as_ref(),
-                                        );
-                                        enter_conflict_mode(commits);
+                                        enter_conflict_mode(commits)
                                     }
                                     Err(err) => show_status(&format!("Squash failed: {err}")),
                                 }
@@ -1515,8 +1510,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                     let graph = graph.clone();
                     let refresh = refresh.clone();
                     let show_status = show_status.clone();
-                    let trashed = trashed.clone();
-                    let pending_trash_op = pending_trash_op.clone();
+                    let trash = trash.clone();
                     let trash_list = trash_list.clone();
                     let trash_scroll = trash_scroll.clone();
                     let on_restore = on_restore.clone();
@@ -1524,7 +1518,12 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                     let enter_conflict_mode = enter_conflict_mode.clone();
                     let list = list.clone();
                     *post_drag.borrow_mut() = Some(Box::new(move || {
-                        let Some(info) = trashed.borrow().get(from as usize).cloned() else {
+                        let Some(info) = trash
+                            .borrow()
+                            .entries()
+                            .get(from as usize)
+                            .map(|e| e.info.clone())
+                        else {
                             return;
                         };
                         let cands = repo.borrow().plan_restore_candidates(
@@ -1538,14 +1537,13 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                         }
 
                         // Run the chosen splice and report the outcome. Forget the
-                        // restored commit by change id — the popover may have let
-                        // the trash drift (mirroring the trash-squash arm).
+                        // restored commit by id — the popover may have let the
+                        // trash rows drift (mirroring the trash-squash arm).
                         let apply: Rc<dyn Fn(&ReorderMove)> = {
                             let repo = repo.clone();
                             let refresh = refresh.clone();
                             let show_status = show_status.clone();
-                            let trashed = trashed.clone();
-                            let pending_trash_op = pending_trash_op.clone();
+                            let trash = trash.clone();
                             let trash_list = trash_list.clone();
                             let trash_scroll = trash_scroll.clone();
                             let on_restore = on_restore.clone();
@@ -1553,36 +1551,33 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             let enter_conflict_mode = enter_conflict_mode.clone();
                             let info = info.clone();
                             Rc::new(move |mv: &ReorderMove| {
-                                let outcome = repo.borrow_mut().restore_commit(
-                                    &mv.target,
-                                    mv.new_parents.clone(),
-                                    mv.new_children.clone(),
-                                    &mv.new_tip,
+                                // A conflicted restore is held back from git, so
+                                // the trash mustn't change either: the removal is
+                                // applied on a clean resolution, dropped on abort.
+                                let outcome = trash.borrow_mut().run_staged(
+                                    TrashOp::Remove(info.id.clone()),
+                                    || {
+                                        repo.borrow_mut().restore_commit(
+                                            &mv.target,
+                                            mv.new_parents.clone(),
+                                            mv.new_children.clone(),
+                                            &mv.new_tip,
+                                        )
+                                    },
                                 );
                                 match outcome {
                                     Ok(SaveOutcome::Clean) => {
-                                        let change_hex = info.change_id_hex();
-                                        trashed
-                                            .borrow_mut()
-                                            .retain(|c| c.change_id_hex() != change_hex);
-                                        *selected_change.borrow_mut() = Some(change_hex);
+                                        *selected_change.borrow_mut() = Some(info.change_id_hex());
                                         refresh();
                                         populate_trash(
                                             &trash_list,
                                             &trash_scroll,
-                                            &trashed.borrow(),
+                                            &trash.borrow(),
                                             on_restore.as_ref(),
                                         );
                                     }
                                     Ok(SaveOutcome::Conflicts { commits }) => {
-                                        // Don't remove from the trash yet: the rewrite
-                                        // is held back from git until the conflicts
-                                        // clear, so the trash mustn't change either.
-                                        // Defer the removal — applied on a clean
-                                        // resolution, dropped on abort.
-                                        *pending_trash_op.borrow_mut() =
-                                            Some(PendingTrashOp::Restore(Box::new(info.clone())));
-                                        enter_conflict_mode(commits);
+                                        enter_conflict_mode(commits)
                                     }
                                     Err(err) => show_status(&format!("Restore failed: {err}")),
                                 }
@@ -1780,12 +1775,12 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
     trash_drag.set_actions(gdk::DragAction::MOVE);
     trash_drag.connect_prepare({
         let trash_list = trash_list.clone();
-        let trashed = trashed.clone();
+        let trash = trash.clone();
         let drag_row = drag_row.clone();
         let drag_origin = drag_origin.clone();
         let drag_from = drag_from.clone();
         move |source, _x, y| {
-            if trashed.borrow().is_empty() {
+            if trash.borrow().entries().is_empty() {
                 return None; // only the hint row is present
             }
             let row = trash_list.row_at_y(y as i32)?;
@@ -1802,7 +1797,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
     trash_drag.connect_drag_begin({
         let drag_row = drag_row.clone();
         let drag_from = drag_from.clone();
-        let trashed = trashed.clone();
+        let trash = trash.clone();
         let repo = repo.clone();
         let commits = commits.clone();
         let commit_rows = commit_rows.clone();
@@ -1816,7 +1811,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
             // The recommendations are commit indices — map each to its display row.
             if let Some(info) = drag_from
                 .get()
-                .and_then(|f| trashed.borrow().get(f).cloned())
+                .and_then(|f| trash.borrow().entries().get(f).map(|e| e.info.clone()))
             {
                 let row_of = |ci: usize| {
                     commit_rows
@@ -1883,8 +1878,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
         let refresh = refresh.clone();
         let show_status = show_status.clone();
         let drag_origin = drag_origin.clone();
-        let trashed = trashed.clone();
-        let pending_trash_op = pending_trash_op.clone();
+        let trash = trash.clone();
         let trash_list = trash_list.clone();
         let trash_scroll = trash_scroll.clone();
         let on_restore = on_restore.clone();
@@ -1928,9 +1922,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
             let display = display.clone();
             let refresh = refresh.clone();
             let show_status = show_status.clone();
-            let trashed = trashed.clone();
-            let trashed_origin = trashed_origin.clone();
-            let pending_trash_op = pending_trash_op.clone();
+            let trash = trash.clone();
             let trash_list = trash_list.clone();
             let trash_scroll = trash_scroll.clone();
             let on_restore = on_restore.clone();
@@ -1942,7 +1934,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                 if origin == DragOrigin::WorkingCopy {
                     // Discard a working-copy `@`. It has no git object to graft back,
                     // so — unlike a dropped commit — it is gone for good: not pushed to
-                    // `trashed`, not listed in the trash. Read its branch + change id
+                    // the trash, not listed there. Read its branch + change id
                     // from the dragged display row, and discard *that* worktree's `@`
                     // (the leaf's commit id churns on the internal snapshot).
                     let (branch, change) = {
@@ -1983,7 +1975,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                     // Each dropped commit, with its origin branch for restore
                     // routing (computed from the pre-drop lanes, before the rebase
                     // orphans them).
-                    let (infos, targets, origins) = {
+                    let (entries, targets) = {
                         let c = commits.borrow();
                         if set.len() >= c.len() {
                             show_status("Can't drop every commit");
@@ -1992,14 +1984,13 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                         let r = repo.borrow();
                         let lb = lane_branches(&r, &c);
                         let primary = r.target_branch_name();
-                        let mut infos = Vec::new();
+                        let mut entries = Vec::new();
                         let mut targets = Vec::new();
-                        let mut origins = Vec::new();
                         for &i in &set {
                             match r.plan_drop_multi(&c, i) {
                                 Some(id) => {
-                                    origins.push(trash_origin(&lb, primary, &c[i].id));
-                                    infos.push(c[i].clone());
+                                    let origin = trash_origin(&lb, primary, &c[i].id);
+                                    entries.push(TrashEntry::new(c[i].clone(), origin));
                                     targets.push(id);
                                 }
                                 None => {
@@ -2008,9 +1999,13 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                                 }
                             }
                         }
-                        (infos, targets, origins)
+                        (entries, targets)
                     };
-                    let outcome = repo.borrow_mut().abandon_commits(targets);
+                    // A conflicted drop is held back from git, so the trash
+                    // push waits for a clean resolution (dropped on abort).
+                    let outcome = trash.borrow_mut().run_staged(TrashOp::Push(entries), || {
+                        repo.borrow_mut().abandon_commits(targets)
+                    });
                     match outcome {
                         Ok(SaveOutcome::Clean) => {
                             // The selected commits are gone; move the selection to the
@@ -2025,29 +2020,15 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             *selected_change.borrow_mut() = survivor;
                             selected_changes.borrow_mut().clear();
                             list.unselect_all();
-                            {
-                                let mut om = trashed_origin.borrow_mut();
-                                for (info, origin) in infos.iter().zip(&origins) {
-                                    if let Some(o) = origin {
-                                        om.insert(info.change_id_hex(), o.clone());
-                                    }
-                                }
-                            }
-                            trashed.borrow_mut().extend(infos);
                             refresh();
                             populate_trash(
                                 &trash_list,
                                 &trash_scroll,
-                                &trashed.borrow(),
+                                &trash.borrow(),
                                 on_restore.as_ref(),
                             );
                         }
-                        Ok(SaveOutcome::Conflicts { commits }) => {
-                            *pending_trash_op.borrow_mut() = Some(PendingTrashOp::Drop(
-                                infos.into_iter().zip(origins).collect(),
-                            ));
-                            enter_conflict_mode(commits);
-                        }
+                        Ok(SaveOutcome::Conflicts { commits }) => enter_conflict_mode(commits),
                         Err(err) => show_status(&format!("Drop failed: {err}")),
                     }
                     return;
@@ -2075,7 +2056,15 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                     let cs = commits.borrow();
                     trash_origin(&lane_branches(&r, &cs), r.target_branch_name(), &info.id)
                 };
-                let outcome = repo.borrow_mut().abandon_commit(&target);
+                // Don't add to the trash before the drop settles: a conflicted one
+                // is held back from git until the conflicts clear, so the push
+                // waits for a clean resolution (dropped on abort).
+                let change_hex = info.change_id_hex();
+                let outcome = trash
+                    .borrow_mut()
+                    .run_staged(TrashOp::Push(vec![TrashEntry::new(info, origin)]), || {
+                        repo.borrow_mut().abandon_commit(&target)
+                    });
                 match outcome {
                     Ok(SaveOutcome::Clean) => {
                         // If the dropped commit was the selected one it's gone now,
@@ -2085,9 +2074,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                         // re-fire `row-selected` so the diff reloads — the same idiom
                         // as the abort handler.
                         let fi = from_ci;
-                        if selected_change.borrow().as_deref()
-                            == Some(info.change_id_hex().as_str())
-                        {
+                        if selected_change.borrow().as_deref() == Some(change_hex.as_str()) {
                             let neighbour = {
                                 let cs = commits.borrow();
                                 cs.get(fi + 1)
@@ -2097,29 +2084,17 @@ pub(crate) fn wire(w: &Widgets, d: &Data, drag: &DragState, cb: &Callbacks) {
                             *selected_change.borrow_mut() = neighbour;
                             list.unselect_all();
                         }
-                        if let Some(o) = &origin {
-                            trashed_origin
-                                .borrow_mut()
-                                .insert(info.change_id_hex(), o.clone());
-                        }
-                        trashed.borrow_mut().push(info);
                         refresh();
                         populate_trash(
                             &trash_list,
                             &trash_scroll,
-                            &trashed.borrow(),
+                            &trash.borrow(),
                             on_restore.as_ref(),
                         );
                     }
-                    Ok(SaveOutcome::Conflicts { commits }) => {
-                        // Don't add to the trash yet: the rewrite is held back from
-                        // git until the conflicts clear. Defer the add — applied on
-                        // a clean resolution, dropped on abort. `enter_conflict_mode`
-                        // selects the commit being resolved, so the pane refreshes.
-                        *pending_trash_op.borrow_mut() =
-                            Some(PendingTrashOp::Drop(vec![(info, origin)]));
-                        enter_conflict_mode(commits);
-                    }
+                    // `enter_conflict_mode` selects the commit being resolved, so
+                    // the pane refreshes.
+                    Ok(SaveOutcome::Conflicts { commits }) => enter_conflict_mode(commits),
                     Err(err) => show_status(&format!("Drop failed: {err}")),
                 }
             }));

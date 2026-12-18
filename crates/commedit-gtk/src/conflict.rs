@@ -19,7 +19,7 @@ use crate::buffer_util::buffer_text;
 use crate::diff_cues::{expand_color, GutterCue};
 use crate::rows::{populate_history, populate_trash};
 use crate::state::{
-    first_commit_row, Callbacks, ConflictCtx, Data, DisplayRow, PaneMode, PendingTrashOp,
+    first_commit_row, Callbacks, ConflictCtx, Data, DisplayRow, PaneMode,
     RestoreToWorktreeCallback, Side, Widgets, CONFLICT_ELISION_LINE, CONFLICT_STRUCTURAL_NOTICE,
     CONFLICT_WINDOW_MAX, HISTORY_PAGE, SAVE_HINT_CONFLICT, SAVE_HINT_DIFF,
 };
@@ -526,9 +526,7 @@ pub(crate) fn build_resolve_current(
     let pane_mode = d.pane_mode.clone();
     let selected_change = d.selected_change.clone();
     let conflict_view = d.conflict_view.clone();
-    let trashed = d.trashed.clone();
-    let trashed_origin = d.trashed_origin.clone();
-    let pending_trash_op = d.pending_trash_op.clone();
+    let trash = d.trash.clone();
     let trash_list = w.trash_list.clone();
     let trash_scroll = w.trash_scroll.clone();
     Rc::new(move || {
@@ -576,33 +574,13 @@ pub(crate) fn build_resolve_current(
                 // The held-back rewrite is now exported, so apply the trash change
                 // that was waiting on it (the dropped commit lands in the trash, or
                 // the restored one leaves it).
-                if let Some(op) = pending_trash_op.borrow_mut().take() {
-                    match op {
-                        PendingTrashOp::Drop(entries) => {
-                            let mut om = trashed_origin.borrow_mut();
-                            let mut t = trashed.borrow_mut();
-                            for (info, origin) in entries {
-                                if let Some(branch) = origin {
-                                    om.insert(info.change_id_hex(), branch);
-                                }
-                                t.push(info);
-                            }
-                        }
-                        PendingTrashOp::Restore(info) => {
-                            let change_hex = info.change_id_hex();
-                            trashed
-                                .borrow_mut()
-                                .retain(|c| c.change_id_hex() != change_hex);
-                            trashed_origin.borrow_mut().remove(&change_hex);
-                        }
-                    }
-                    populate_trash(
-                        &trash_list,
-                        &trash_scroll,
-                        &trashed.borrow(),
-                        on_restore.as_ref(),
-                    );
-                }
+                trash.borrow_mut().settle(&SaveOutcome::Clean);
+                populate_trash(
+                    &trash_list,
+                    &trash_scroll,
+                    &trash.borrow(),
+                    on_restore.as_ref(),
+                );
                 exit_conflict_mode();
                 refresh();
                 show_status("Conflicts resolved — rewrite applied.");
@@ -641,7 +619,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, cb: &Callbacks) {
         let show_status = show_status.clone();
         let list = list.clone();
         let display = d.display.clone();
-        let pending_trash_op = d.pending_trash_op.clone();
+        let trash = d.trash.clone();
         move |_| {
             if let Err(err) = repo.borrow_mut().abort() {
                 show_status(&format!("Abort failed: {err}"));
@@ -650,7 +628,7 @@ pub(crate) fn wire(w: &Widgets, d: &Data, cb: &Callbacks) {
             // The rewrite is rolled back, so drop any trash change it was waiting
             // on — leaving the trash as it was before the drop/restore. (The trash
             // was never optimistically changed, so nothing to repopulate.)
-            pending_trash_op.borrow_mut().take();
+            trash.borrow_mut().discard_staged();
             exit_conflict_mode();
             // `refresh` re-selects the aborted commit by change id and unconditionally
             // re-renders the pane (it drives the pane router itself), so the diff

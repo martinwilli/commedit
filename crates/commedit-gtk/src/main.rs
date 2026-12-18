@@ -23,6 +23,7 @@ use commedit_engine::patch_edit::{
 use commedit_engine::repo::Repo;
 use commedit_engine::rewrite::{BatchEdit, Identity};
 use commedit_engine::tabwidth::{TabWidthResolver, DEFAULT_TAB_WIDTH};
+use commedit_engine::trash::{Trash, TrashEntry, TrashOp};
 use commedit_engine::tree::FileEdit;
 use commedit_engine::workcopy::WcTarget;
 use commedit_engine::CommitId;
@@ -315,15 +316,11 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         Rc::new(RefCell::new(HashMap::new()));
     // Commits dropped to the trash this session, newest drop last. They are no
     // longer on the branch but their objects survive, so they can be dragged back
-    // into history to restore them (see `Repo::restore_commit`).
-    let trashed: Rc<RefCell<Vec<CommitInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    // Each trashed commit's origin branch (change-id hex → short-name), recorded at
-    // drop time so "restore to working tree" routes back to that branch's worktree.
-    let trashed_origin: Rc<RefCell<HashMap<String, String>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-    // A trash add/remove held back while a conflicted drop/restore is resolved —
-    // applied on a clean resolution, discarded on abort (see `PendingTrashOp`).
-    let pending_trash_op: Rc<RefCell<Option<PendingTrashOp>>> = Rc::new(RefCell::new(None));
+    // into history to restore them (see `Repo::restore_commit`). Each entry keeps
+    // the branch it was dropped from, so "restore to working tree" routes back to
+    // that branch's worktree. A drop/restore that conflicted stages its trash
+    // change here until the rewrite settles (see `Trash::settle`).
+    let trash: Rc<RefCell<Trash>> = Rc::new(RefCell::new(Trash::new()));
     // Which list the in-flight drag started in, set on drag prepare.
     let drag_origin: Rc<Cell<DragOrigin>> = Rc::new(Cell::new(DragOrigin::History));
     // The row currently being dragged, so it can be un-dimmed when the drag ends.
@@ -1110,9 +1107,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         draw_graph: draw_graph.clone(),
         hollow: hollow.clone(),
         commit_rows: commit_rows.clone(),
-        trashed: trashed.clone(),
-        trashed_origin: trashed_origin.clone(),
-        pending_trash_op: pending_trash_op.clone(),
+        trash: trash.clone(),
         selected_change: selected_change.clone(),
         selected_changes: selected_changes.clone(),
         pane_mode: pane_mode.clone(),
@@ -3551,9 +3546,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // trash row whose button fired.
     *on_restore_slot.borrow_mut() = Some({
         let repo = repo.clone();
-        let trashed = trashed.clone();
-        let trashed_origin = trashed_origin.clone();
-        let pending_trash_op = pending_trash_op.clone();
+        let trash = trash.clone();
         let trash_list = trash_list.clone();
         let trash_scroll = trash_scroll.clone();
         let refresh = refresh.clone();
@@ -3563,9 +3556,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let on_restore = on_restore.clone();
         Rc::new(move |idx: i32| {
             let repo = repo.clone();
-            let trashed = trashed.clone();
-            let trashed_origin = trashed_origin.clone();
-            let pending_trash_op = pending_trash_op.clone();
+            let trash = trash.clone();
             let trash_list = trash_list.clone();
             let trash_scroll = trash_scroll.clone();
             let refresh = refresh.clone();
@@ -3580,14 +3571,15 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     );
                     return;
                 }
-                let Some(info) = trashed.borrow().get(idx as usize).cloned() else {
+                let Some(TrashEntry { info, origin }) =
+                    trash.borrow().entries().get(idx as usize).cloned()
+                else {
                     return;
                 };
                 // Route the restore to the worktree of the branch this commit was
                 // dropped from (recorded at drop time). No origin recorded ⇒ the
                 // launch worktree (as before); an origin whose branch has no worktree
                 // to land in ⇒ refuse rather than silently use the launch one.
-                let origin = trashed_origin.borrow().get(&info.change_id_hex()).cloned();
                 let target = match &origin {
                     Some(branch) => match repo.borrow().wc_target_for_branch(branch) {
                         Some(t) => t,
@@ -3600,36 +3592,31 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     },
                     None => WcTarget::Launch,
                 };
-                let outcome = repo
-                    .borrow_mut()
-                    .restore_to_working_copy_at(target, &info.id);
+                // Its changes become uncommitted, so it leaves the trash. If they
+                // overlap existing uncommitted edits, the removal waits until the
+                // overlap resolves clean (dropped on abort).
+                let outcome =
+                    trash
+                        .borrow_mut()
+                        .run_staged(TrashOp::Remove(info.id.clone()), || {
+                            repo.borrow_mut()
+                                .restore_to_working_copy_at(target, &info.id)
+                        });
                 match outcome {
                     Ok(SaveOutcome::Clean) => {
-                        // Its changes are now uncommitted; drop it from the trash.
-                        let change_hex = info.change_id_hex();
-                        trashed
-                            .borrow_mut()
-                            .retain(|c| c.change_id_hex() != change_hex);
-                        trashed_origin.borrow_mut().remove(&change_hex);
                         // refresh() rebuilds history + the working-copy rows (the new
                         // uncommitted entry); repopulate the trash to drop its row.
                         refresh();
                         populate_trash(
                             &trash_list,
                             &trash_scroll,
-                            &trashed.borrow(),
+                            &trash.borrow(),
                             worktree_bound.then_some(&on_restore),
                         );
                         show_status("Restored the commit's changes to the working tree");
                     }
-                    Ok(SaveOutcome::Conflicts { commits }) => {
-                        // The changes overlap existing uncommitted edits: hold the
-                        // trash removal until the overlap resolves clean (dropped on
-                        // abort), and resolve it like any conflict.
-                        *pending_trash_op.borrow_mut() =
-                            Some(PendingTrashOp::Restore(Box::new(info.clone())));
-                        enter_conflict_mode(commits);
-                    }
+                    // Resolve the overlap like any conflict.
+                    Ok(SaveOutcome::Conflicts { commits }) => enter_conflict_mode(commits),
                     Err(err) => show_status(&format!("Restore to working tree failed: {err}")),
                 }
             });
@@ -3813,8 +3800,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let list = list.clone();
         let commits = commits.clone();
         let commit_rows = commit_rows.clone();
-        let trashed = trashed.clone();
-        let pending_trash_op = pending_trash_op.clone();
+        let trash = trash.clone();
         let trash_list = trash_list.clone();
         let trash_scroll = trash_scroll.clone();
         let on_restore = on_restore.clone();
@@ -3896,8 +3882,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 let refresh = refresh.clone();
                 let select_default = select_default.clone();
                 let show_status = show_status.clone();
-                let trashed = trashed.clone();
-                let pending_trash_op = pending_trash_op.clone();
+                let trash = trash.clone();
                 let trash_list = trash_list.clone();
                 let trash_scroll = trash_scroll.clone();
                 let on_restore = on_restore.clone();
@@ -3929,12 +3914,11 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     exit_conflict_mode();
                     // The jump undoes the session's drops, so empty the trash bin
                     // and drop any trash change a held-back rewrite was waiting on.
-                    pending_trash_op.borrow_mut().take();
-                    trashed.borrow_mut().clear();
+                    trash.borrow_mut().clear();
                     populate_trash(
                         &trash_list,
                         &trash_scroll,
-                        &trashed.borrow(),
+                        &trash.borrow(),
                         worktree_bound.then_some(&on_restore),
                     );
                     // `refresh` re-selects the prior selection by change id and
@@ -4051,8 +4035,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let refresh = refresh.clone();
         let select_default = select_default.clone();
         let show_status = show_status.clone();
-        let trashed = trashed.clone();
-        let pending_trash_op = pending_trash_op.clone();
+        let trash = trash.clone();
         let trash_list = trash_list.clone();
         let trash_scroll = trash_scroll.clone();
         let on_restore = on_restore.clone();
@@ -4079,12 +4062,11 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
             // The same post-rewrite reset a time-travel jump runs: the fresh
             // session has no conflict in flight and an empty trash.
             exit_conflict_mode();
-            pending_trash_op.borrow_mut().take();
-            trashed.borrow_mut().clear();
+            trash.borrow_mut().clear();
             populate_trash(
                 &trash_list,
                 &trash_scroll,
-                &trashed.borrow(),
+                &trash.borrow(),
                 worktree_bound.then_some(&on_restore),
             );
             history_limit.set(HISTORY_PAGE);
@@ -4164,7 +4146,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     populate_trash(
         &trash_list,
         &trash_scroll,
-        &trashed.borrow(),
+        &trash.borrow(),
         worktree_bound.then_some(&on_restore),
     );
 

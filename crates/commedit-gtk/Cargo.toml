@@ -18,6 +18,8 @@ commedit-mcp = { path = "../commedit-mcp", default-features = false }
 anyhow.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
 sourceview5 = { version = "0.11", features = ["v5_4"] }
+# The Claude pane's terminal.
+vte4 = "0.10"
 libspelling = "0.5"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 # Only for the error type of commedit-mcp's SessionHost.

@@ -46,6 +46,7 @@ use syntect::parsing::SyntaxSet;
 mod state;
 use crate::state::*;
 mod agent_host;
+mod agent_pane;
 mod blame_col;
 mod buffer_util;
 use crate::buffer_util::*;
@@ -954,9 +955,17 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     let content_stack = Stack::new();
     content_stack.add_named(&paned, Some("edit"));
     content_stack.add_named(&compare_scroll, Some("compare"));
+    // The Claude pane goes beside the stack, not into its "edit" page, so
+    // Compare doesn't hide the agent mid-chat. It opens leaving the editor
+    // beside the history list a usable width. Its toggle is wired once the
+    // agent socket is up, below.
+    let agent_pane = agent_pane::AgentPane::new(&content_stack, win_state.agent_width, {
+        let paned = paned.clone();
+        move || paned.position()
+    });
 
     let root = GtkBox::new(Orientation::Vertical, 0);
-    root.append(&content_stack);
+    root.append(agent_pane.root());
 
     // The header bar keeps the window title and the window controls; the Save
     // action lives in the bottom action bar. The custom controls are the
@@ -1033,9 +1042,10 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     header.pack_start(&branch_menu);
     header.pack_start(&search_entry);
     // pack_end fills right-to-left, so packing the history button first leaves
-    // "Compare" to its left, and the text size left of that:
-    // [ 100% ][ Compare ][ ↺ ].
+    // "Claude" to its left, then "Compare", and the text size left of that:
+    // [ 100% ][ Compare ][ Claude ][ ↺ ].
     header.pack_end(&history_button);
+    header.pack_end(agent_pane.toggle());
     header.pack_end(&compare_button);
     header.pack_end(&font_dropdown);
 
@@ -4704,14 +4714,15 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     // Remember the window geometry across sessions: on close, persist the size
     // (`default_size` reports the un-maximized size to restore to), the maximized
     // state, the two divider positions (commit-list width, message-pane height),
-    // the text-size level and the two ruler columns. Position is deliberately
-    // not stored — GTK4/Wayland can't restore it.
+    // the text-size level, the two ruler columns and the Claude pane's width.
+    // Position is deliberately not stored — GTK4/Wayland can't restore it.
     {
         let paned = paned.clone();
         let right_paned = right_paned.clone();
         let font_dropdown = font_dropdown.clone();
         let message_ruler = message_ruler.clone();
         let diff_ruler = diff_ruler.clone();
+        let agent_pane = agent_pane.clone();
         let repo = repo.clone();
         window.connect_close_request(move |window| {
             let (width, height) = window.default_size();
@@ -4724,6 +4735,7 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 font_pct: fontsize::level_at(font_dropdown.selected()),
                 ruler_column: message_ruler.column(),
                 diff_ruler_column: diff_ruler.column(),
+                agent_width: agent_pane.width(),
             }
             .save();
             // Persist the session's jj index to the cache so the next launch primes
@@ -4926,10 +4938,15 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                 "commedit: agents reach this window at COMMEDIT_UI_SOCKET={}",
                 socket.path().display()
             );
+            agent_pane.start(
+                Ok(socket.path().to_path_buf()),
+                repo.borrow().workspace_root(),
+            );
             Some(socket)
         }
         Err(err) => {
             eprintln!("commedit: no agent socket for this window: {err}");
+            agent_pane.start(Err(err.to_string()), repo.borrow().workspace_root());
             None
         }
     };

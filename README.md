@@ -254,18 +254,19 @@ dependencies installed first:
 - **libspelling** (GTK 4 spell-check library) for the message-field spell checker.
   It checks against your system's enchant dictionaries, so also install a dictionary
   for your language (e.g. `hunspell-en-us` or `aspell-en`) if you don't have one.
+- **VTE** for GTK 4 (≥ 0.65), the terminal widget of the Claude pane.
 
 Install the dependencies, then unpack the tarball and run it:
 
 ```sh
 # macOS (Apple Silicon)
-brew install git gtk4 gtksourceview5 libspelling
+brew install git gtk4 gtksourceview5 libspelling vte3
 tar -xzf commedit-macos-aarch64.tar.gz
 xattr -dr com.apple.quarantine commedit   # the binary is unsigned; clear Gatekeeper
 ./commedit /path/to/repo
 
 # Debian / Ubuntu (24.04+; 22.04 ships GTK 4.6, too old)
-sudo apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2
+sudo apt install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2 libvte-2.91-gtk4-0
 tar -xzf commedit-linux-x86_64.tar.gz   # or commedit-linux-aarch64.tar.gz on ARM64
 ./commedit /path/to/repo
 ```
@@ -274,9 +275,9 @@ The runtime library packages on other common distributions:
 
 | Distribution    | Install command                                                      |
 | --------------- | -------------------------------------------------------------------- |
-| Fedora          | `sudo dnf install git gtk4 gtksourceview5 libspelling`               |
-| Arch Linux      | `sudo pacman -S git gtk4 gtksourceview5 libspelling`                 |
-| openSUSE        | `sudo zypper install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2` |
+| Fedora          | `sudo dnf install git gtk4 gtksourceview5 libspelling vte291-gtk4`   |
+| Arch Linux      | `sudo pacman -S git gtk4 gtksourceview5 libspelling vte4`            |
+| openSUSE        | `sudo zypper install git libgtk-4-1 libgtksourceview-5-0 libspelling-1-2 libvte-2_91-0` |
 
 Drop the `commedit` binary somewhere on your `PATH` (e.g. `~/.local/bin` or
 `/usr/local/bin`) to launch it from anywhere. There is no Windows release.
@@ -284,9 +285,10 @@ Drop the `commedit` binary somewhere on your `PATH` (e.g. `~/.local/bin` or
 ## Building and running
 
 comm(ed)it is a Rust workspace; you need a Rust toolchain, `git` on your `PATH`,
-and the system GTK4, libsourceview5 and libspelling **development** libraries (e.g.
-`libgtk-4-dev`, `libgtksourceview-5-dev` and `libspelling-1-dev` on Debian/Ubuntu, or
-`gtk4-devel`, `gtksourceview5-devel` and `libspelling-devel` on Fedora).
+and the system GTK4, libsourceview5, libspelling and VTE (GTK 4) **development**
+libraries (e.g. `libgtk-4-dev`, `libgtksourceview-5-dev`, `libspelling-1-dev` and
+`libvte-2.91-gtk4-dev` on Debian/Ubuntu, or `gtk4-devel`, `gtksourceview5-devel`,
+`libspelling-devel` and `vte291-gtk4-devel` on Fedora).
 
 ```sh
 cargo build                 # build the workspace

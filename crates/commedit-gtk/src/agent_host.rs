@@ -11,7 +11,9 @@
 //! has unsaved edits, naming them; and once a job changed the session, the
 //! window catches up (refreshes, or enters or leaves conflict mode), unless
 //! unsaved edits make that wait for a later job. An agent may also ask what
-//! the window shows (`ui_context`), answered in turn with the jobs.
+//! the window shows (`ui_context`), answered in turn with the jobs, and have
+//! it catch up with the files on disk and with git (`ui_refresh`), which
+//! follows the job rules but for the refusal.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -25,11 +27,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use commedit_engine::repo::Repo;
+use commedit_engine::repo::{HeadState, Repo};
 use commedit_engine::trash::Trash;
-use commedit_mcp::dto::{UiContextResp, UiDiffSelectionDto, UiMessageSelectionDto};
+use commedit_mcp::dto::{UiContextResp, UiDiffSelectionDto, UiMessageSelectionDto, UiRefreshResp};
 use commedit_mcp::error::invalid;
-use commedit_mcp::host::{serve_socket, Access, SessionHost, SessionJob, UiReply};
+use commedit_mcp::host::{head_refusal, serve_socket, Access, SessionHost, SessionJob, UiReply};
 use gtk::glib;
 use gtk::prelude::*;
 use rmcp::ErrorData;
@@ -86,6 +88,8 @@ pub(crate) struct WindowSession {
     pub(crate) context: Rc<dyn Fn(bool) -> UiContextResp>,
     /// Bring the window up to date with a session a job changed.
     pub(crate) catch_up: Rc<dyn Fn()>,
+    /// Tell the user something in the status line.
+    pub(crate) note: Rc<dyn Fn(&str)>,
     /// The ids of the operations agents recorded, for Edit history to mark.
     pub(crate) agent_ops: Rc<RefCell<HashSet<String>>>,
     /// Briefly highlight the rows of the given change ids, once caught up.
@@ -114,16 +118,7 @@ impl WindowSession {
                 return Ran::default();
             }
         }
-        // Every change to the session is a jj operation: a rewrite, a
-        // time-travel, a snapshot of new working-copy edits, a HEAD catch-up.
-        let mark = |repo: &Repo| {
-            (
-                repo.repo.op_id().clone(),
-                repo.op_cursor(),
-                repo.is_pending(),
-            )
-        };
-        let before = mark(&self.repo.borrow());
+        let before = fingerprint(&self.repo.borrow());
         let known: HashSet<String> = self
             .repo
             .borrow()
@@ -151,10 +146,66 @@ impl WindowSession {
             }
         }
         Ran {
-            changed: mark(&self.repo.borrow()) != before,
+            changed: fingerprint(&self.repo.borrow()) != before,
             touched,
         }
     }
+
+    /// Catch the session up with git and the files on disk, as an agent asks
+    /// after editing files or running plain git: absorb the commits made on
+    /// HEAD, then snapshot every worktree's uncommitted changes. Whether that
+    /// changed the session, or why it can't, for the user and for the agent.
+    fn refresh_from_disk(&self) -> Result<bool, (String, String)> {
+        let mut repo = self.repo.borrow_mut();
+        // Git is frozen while a rewrite is held; the conflict view shows that.
+        if repo.is_pending() {
+            return Ok(false);
+        }
+        if let Some(refused) = head_notes(&repo.head_state()) {
+            return Err(refused);
+        }
+        let before = fingerprint(&repo);
+        repo.sync_to_git_head()
+            .and_then(|_| repo.snapshot_working_copy())
+            .map_err(|err| {
+                (
+                    format!("Catching up with git failed: {err:#}"),
+                    format!("the window can't catch up with git: {err:#}"),
+                )
+            })?;
+        Ok(fingerprint(&repo) != before)
+    }
+}
+
+/// What the window tells the user, and an agent asking it to catch up, while
+/// git HEAD stands where `head` says; None where the window follows it. A
+/// detached HEAD is likely a rebase or a bisect running, which the window
+/// waits out; HEAD on another branch or the branch rewritten takes a Reload.
+fn head_notes(head: &HeadState) -> Option<(String, String)> {
+    let note = match head {
+        HeadState::Followed => return None,
+        HeadState::Detached(branch) => {
+            format!("HEAD detached from {branch}; waiting until it's back, or Reload")
+        }
+        HeadState::OtherBranch(branch) => {
+            format!("Branch {branch} is checked out now; Reload to edit it")
+        }
+        HeadState::Rewritten => {
+            "The branch was rewritten outside comm(ed)it; Reload to pick that up".to_string()
+        }
+    };
+    Some((note, head_refusal(head)?))
+}
+
+/// What tells whether the session changed: every change is a jj operation (a
+/// rewrite, a time-travel, a snapshot of new working-copy edits, a HEAD
+/// catch-up), or moves the cursor over them, or holds a rewrite back.
+fn fingerprint(repo: &Repo) -> impl PartialEq {
+    (
+        repo.repo.op_id().clone(),
+        repo.op_cursor(),
+        repo.is_pending(),
+    )
 }
 
 /// Why a write is refused while the user holds `unsaved` edits: names them,
@@ -181,6 +232,8 @@ enum Job {
     Session(Access, SessionJob),
     /// What the window shows (`ui_context`).
     Context(bool, UiReply<UiContextResp>),
+    /// Catch up with the files on disk and with git (`ui_refresh`).
+    Refresh(UiReply<UiRefreshResp>),
 }
 
 /// Run the agents' jobs on the main thread, one at a time and in order, until
@@ -195,23 +248,44 @@ async fn run_jobs(
     // window from catching up, the next job does.
     let mut behind = false;
     while let Some(job) = jobs.recv().await {
-        let (access, job) = match job {
-            Job::Session(access, job) => (access, job),
-            // Reading the widgets needs no gesture to end.
-            Job::Context(full, reply) => {
-                let _ = reply.send(Ok((window.context)(full)));
-                continue;
-            }
-        };
+        // Reading the widgets needs no gesture to end.
+        if let Job::Context(full, reply) = job {
+            let _ = reply.send(Ok((window.context)(full)));
+            continue;
+        }
         settle(&*window.busy).await;
         if stopped.get() {
             break;
         }
-        let ran = window.run(access, job);
+        let mut refreshed = None;
+        let ran = match job {
+            Job::Session(access, job) => window.run(access, job),
+            Job::Refresh(reply) => match window.refresh_from_disk() {
+                Ok(changed) => {
+                    refreshed = Some(reply);
+                    Ran {
+                        changed,
+                        touched: Vec::new(),
+                    }
+                }
+                Err((note, refusal)) => {
+                    (window.note)(&note);
+                    let _ = reply.send(Err(invalid(refusal)));
+                    continue;
+                }
+            },
+            Job::Context(..) => continue,
+        };
         behind |= ran.changed;
         if behind && (window.unsaved)().is_clean() {
             (window.catch_up)();
             behind = false;
+        }
+        if let Some(reply) = refreshed {
+            let _ = reply.send(Ok(UiRefreshResp {
+                changed: ran.changed,
+                deferred: behind,
+            }));
         }
         if !ran.touched.is_empty() {
             (window.flash)(&ran.touched);
@@ -252,6 +326,10 @@ impl SessionHost for WindowHost {
 
     fn ui_context(&self, full: bool, reply: UiReply<UiContextResp>) -> Result<(), ErrorData> {
         self.queue(Job::Context(full, reply))
+    }
+
+    fn ui_refresh(&self, reply: UiReply<UiRefreshResp>) -> Result<(), ErrorData> {
+        self.queue(Job::Refresh(reply))
     }
 }
 
@@ -602,6 +680,28 @@ diff --git a/dir/two words.h b/dir/two words.h
     }
 
     #[test]
+    fn head_off_the_branch_gets_one_hint() {
+        assert!(head_notes(&HeadState::Followed).is_none());
+        let (note, refusal) = head_notes(&HeadState::Detached("main".into())).unwrap();
+        assert!(note.starts_with("HEAD detached from main"), "{note}");
+        assert!(note.contains("waiting until it's back"), "{note}");
+        assert!(refusal.contains("retry once git is done"), "{refusal}");
+        let (note, refusal) = head_notes(&HeadState::OtherBranch("other".into())).unwrap();
+        assert_eq!(note, "Branch other is checked out now; Reload to edit it");
+        assert!(refusal.contains("branch 'other'"), "{refusal}");
+        for head in [
+            HeadState::Detached("main".into()),
+            HeadState::OtherBranch("other".into()),
+            HeadState::Rewritten,
+        ] {
+            let (note, refusal) = head_notes(&head).unwrap();
+            assert_eq!(note.matches("Reload").count(), 1, "{note}");
+            assert!(refusal.contains("Reload the window"), "{refusal}");
+            assert!(!note.contains("Some(") && !refusal.contains("Some("));
+        }
+    }
+
+    #[test]
     fn a_refusal_names_the_unsaved_edits() {
         let text = refusal(&DirtyParts {
             message: true,
@@ -683,7 +783,8 @@ diff --git a/dir/two words.h b/dir/two words.h
     /// The window side end to end, minus the widgets: jobs run on the thread
     /// iterating the main context, a write waits out a gesture and is refused
     /// while dirty, the window catches up after one and marks its operation,
-    /// and dropping the socket stops it all and removes the file.
+    /// and after a refresh unless dirty or rewritten. Dropping the socket stops
+    /// it all and removes the file.
     #[test]
     fn a_window_serves_its_session_until_dropped() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -701,6 +802,7 @@ diff --git a/dir/two words.h b/dir/two words.h
         let busy = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
         let catch_ups = Rc::new(Cell::new(0));
+        let notes: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let agent_ops = Rc::new(RefCell::new(HashSet::new()));
         let flashed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let window = WindowSession {
@@ -726,6 +828,10 @@ diff --git a/dir/two words.h b/dir/two words.h
                 let catch_ups = catch_ups.clone();
                 Rc::new(move || catch_ups.set(catch_ups.get() + 1))
             },
+            note: {
+                let notes = notes.clone();
+                Rc::new(move |note: &str| notes.borrow_mut().push(note.to_string()))
+            },
             agent_ops: agent_ops.clone(),
             flash: {
                 let flashed = flashed.clone();
@@ -740,6 +846,7 @@ diff --git a/dir/two words.h b/dir/two words.h
                 let path = socket.path().to_path_buf();
                 let client = std::thread::spawn({
                     let (busy, dirty) = (busy.clone(), dirty.clone());
+                    let dir = dir.clone();
                     move || {
                         let mut client = Client::connect(&path);
                         let refused = client.reword(&head, "A (agent)");
@@ -764,6 +871,28 @@ diff --git a/dir/two words.h b/dir/two words.h
                         let landed = client.reword(&head, "A (agent)");
                         assert!(start.elapsed() >= gesture, "the job waited for the gesture");
                         assert!(landed.contains("status: clean"), "{landed}");
+
+                        // A commit with plain git and an edit on disk get caught
+                        // up with, once.
+                        std::fs::write(dir.join("g.txt"), "g\n").unwrap();
+                        git(&dir, &["add", "g.txt"]);
+                        git(&dir, &["commit", "-q", "-m", "B"]);
+                        std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+                        let refresh = r#"{"name":"ui_refresh","arguments":{}}"#;
+                        let refreshed = client.request("tools/call", refresh);
+                        assert!(refreshed.contains("changed: true"), "{refreshed}");
+                        assert!(!refreshed.contains("deferred"), "{refreshed}");
+                        let refreshed = client.request("tools/call", refresh);
+                        assert!(refreshed.contains("changed: false"), "{refreshed}");
+                        // Unsaved edits hold the window back.
+                        dirty.store(true, Ordering::SeqCst);
+                        std::fs::write(dir.join("f.txt"), "c\n").unwrap();
+                        let refreshed = client.request("tools/call", refresh);
+                        assert!(refreshed.contains("deferred: true"), "{refreshed}");
+                        // A rewrite can't be followed.
+                        git(&dir, &["commit", "-q", "--amend", "-m", "B amended"]);
+                        let refused = client.request("tools/call", refresh);
+                        assert!(refused.contains("Reload the window"), "{refused}");
                     }
                 });
                 while !client.is_finished() {
@@ -771,7 +900,10 @@ diff --git a/dir/two words.h b/dir/two words.h
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 client.join().unwrap();
-                assert_eq!(catch_ups.get(), 1);
+                // The reword and the first refresh.
+                assert_eq!(catch_ups.get(), 2);
+                assert_eq!(notes.borrow().len(), 1);
+                assert!(notes.borrow()[0].contains("Reload"));
                 // The reword is the agent's, and its commit is pointed at.
                 let ops = repo.borrow().session_ops().to_vec();
                 assert_eq!(ops.len(), 1);
@@ -789,6 +921,6 @@ diff --git a/dir/two words.h b/dir/two words.h
                 assert_eq!(Rc::strong_count(&repo), 1);
             })
             .unwrap();
-        assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "A (agent)");
+        assert_eq!(git(&dir, &["log", "--format=%s"]), "B amended\nA (agent)");
     }
 }

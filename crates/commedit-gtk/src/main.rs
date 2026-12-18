@@ -4890,6 +4890,8 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
                     }
                 })
             },
+            // Why the window can't catch up with git, when an agent asks it to.
+            note: show_status.clone(),
             agent_ops: agent_ops.clone(),
             // Point at the rows an agent's edit touched, as hovering its Edit
             // history entry would.

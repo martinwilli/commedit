@@ -194,6 +194,7 @@ impl CommeditServer {
                 // another branch), so check it on the host's own thread.
                 host::run(&**host, access, move |repo, trash| {
                     ensure_hosted_session(&id, repo)?;
+                    ensure_head_followed(repo)?;
                     work(repo, trash)
                 })
                 .await
@@ -252,6 +253,19 @@ fn ensure_hosted_session(id: &str, repo: &Repo) -> Result<(), ErrorData> {
         )));
     }
     Ok(())
+}
+
+/// Refuse work on a window's session while git HEAD is where the window
+/// can't follow it: off its branch (detached while a rebase runs, or on
+/// another one), where the HEAD catch-up fails, or on its branch rewritten
+/// behind its back (an amend, a rebase, a reset), which the catch-up would
+/// import regardless, leaving the window on the commits git dropped. HEAD's
+/// return or the window's Reload ends that.
+fn ensure_head_followed(repo: &Repo) -> Result<(), ErrorData> {
+    match host::head_refusal(&repo.head_state()) {
+        Some(why) => Err(invalid(why)),
+        None => Ok(()),
+    }
 }
 
 /// Refuse a mutation (or time-travel) while a conflicted rewrite is held: the

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use commedit_engine::repo::Repo;
+use commedit_engine::repo::{HeadState, Repo};
 use commedit_engine::trash::Trash;
 use rmcp::{ErrorData, ServiceExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -67,6 +67,29 @@ pub trait SessionHost: Send + Sync + 'static {
 /// The refusal of a host (or a standalone server) that has no window.
 pub(crate) fn no_window() -> ErrorData {
     invalid("this server is not attached to a comm(ed)it window, so there is no window to ask")
+}
+
+/// Why a window's session takes no tool work while git HEAD stands where
+/// `head` says, in an agent's terms; None where the window follows HEAD. The
+/// window's own catch-up (`ui_refresh`) refuses with the same words.
+pub fn head_refusal(head: &HeadState) -> Option<String> {
+    Some(match head {
+        HeadState::Followed => return None,
+        HeadState::Detached(branch) => format!(
+            "HEAD is detached from branch '{branch}', likely a rebase or a bisect in progress, \
+             and the comm(ed)it window waits for it to return: retry once git is done there, \
+             or ask the user to Reload the window"
+        ),
+        HeadState::OtherBranch(branch) => format!(
+            "branch '{branch}' is checked out now, not what the comm(ed)it window edits: ask \
+             the user to Reload the window to edit it, then retry"
+        ),
+        HeadState::Rewritten => String::from(
+            "the branch was rewritten behind the comm(ed)it window's back (an amend, a \
+             rebase or a reset), which it can't follow: ask the user to Reload the window, \
+             then retry. Rewrite history with the commedit tools instead.",
+        ),
+    })
 }
 
 /// Send a request to a host's window with `submit` and await its answer.

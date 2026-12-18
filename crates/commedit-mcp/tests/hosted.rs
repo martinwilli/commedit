@@ -2,8 +2,10 @@
 //! window serves its own: the tool work travels to the host's thread as jobs.
 //! A mutation lands; a write is refused while the host has unsaved edits but a
 //! read (and a dry run) is not; a foreign session id and the lifecycle tools
-//! are refused; the instructions name the window's session. Only a hosted
-//! server has the window tools: what it shows, and catching it up.
+//! are refused, and so is HEAD off the window's branch or its history
+//! rewritten behind the window's back; the instructions name the window's
+//! session. Only a hosted server has the
+//! window tools: what it shows, and catching it up.
 
 mod common;
 
@@ -204,6 +206,77 @@ async fn the_instructions_name_the_window_session() {
     // A standalone server says nothing about a window.
     let text = open_server(dir).get_info().instructions.unwrap_or_default();
     assert!(!text.contains("Window session"));
+}
+
+#[tokio::test]
+async fn history_rewritten_behind_the_window_is_refused() {
+    let tmp = two_commit_repo();
+    let dir = tmp.path();
+    let (server, _host) = hosted(dir).await;
+
+    git(dir, &["commit", "-q", "--amend", "-m", "B amended"]);
+    let err = expect_err(
+        server
+            .list_history(Parameters(ListHistoryReq {
+                session: sel("main"),
+                limit: None,
+                offset: None,
+                fields: None,
+                working_copy: None,
+            }))
+            .await,
+    );
+    assert!(
+        err.message.contains("Reload the window"),
+        "message: {}",
+        err.message
+    );
+    let err = expect_err(
+        server
+            .edit_message(Parameters(reword_head(dir, "main", "B again")))
+            .await,
+    );
+    assert!(
+        err.message.contains("Reload the window"),
+        "message: {}",
+        err.message
+    );
+    assert_eq!(git_log_subjects(dir), vec!["B amended", "A"]);
+}
+
+#[tokio::test]
+async fn head_off_the_window_branch_is_refused() {
+    let tmp = two_commit_repo();
+    let dir = tmp.path();
+    let (server, _host) = hosted(dir).await;
+    let list = || ListHistoryReq {
+        session: sel("main"),
+        limit: None,
+        offset: None,
+        fields: None,
+        working_copy: None,
+    };
+
+    // A rebase running: the window waits for HEAD to come back.
+    git(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let err = expect_err(server.list_history(Parameters(list())).await);
+    assert!(
+        err.message.contains("detached from branch 'main'") && err.message.contains("retry"),
+        "message: {}",
+        err.message
+    );
+    git(dir, &["checkout", "-q", "main"]);
+    server.list_history(Parameters(list())).await.unwrap();
+
+    // Another branch only a Reload picks up.
+    git(dir, &["checkout", "-q", "-b", "other"]);
+    let err = expect_err(server.list_history(Parameters(list())).await);
+    assert!(
+        err.message.contains("branch 'other'") && err.message.contains("Reload the window"),
+        "message: {}",
+        err.message
+    );
+    assert!(!err.message.contains("Some("), "message: {}", err.message);
 }
 
 #[tokio::test]

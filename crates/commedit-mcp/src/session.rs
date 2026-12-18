@@ -12,6 +12,7 @@ use commedit_engine::graph::compute_graph;
 use commedit_engine::history::{history, history_limited, CommitInfo, IdAbbrev, ReorderMove};
 use commedit_engine::repo::Repo;
 use commedit_engine::rewrite::Identity;
+use commedit_engine::trash::Trash;
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use rmcp::ErrorData;
@@ -21,56 +22,20 @@ use crate::dto::{IdentityFieldsDto, SessionInfoDto, WorkingCopyStatusResp};
 use crate::error::{internal, invalid};
 use crate::server::CommeditServer;
 
-/// Dropped commits of this session, restorable until the server exits, plus
-/// the trash mutation staged by an in-flight drop/restore/squash-from-trash.
-///
-/// The staged op mirrors the GTK side's `PendingTrashOp`: a mutation's effect
-/// on the trash must not land while its rewrite is held back conflicted — only
-/// [`TrashState::settle`] on a `Clean` outcome applies it, and an abort or
-/// time-travel discards it.
-#[derive(Default)]
-pub struct TrashState {
-    pub entries: Vec<CommitInfo>,
-    pub staged: Option<PendingTrashOp>,
-}
-
-/// A trash mutation waiting for its rewrite to settle clean.
-pub enum PendingTrashOp {
-    /// `drop_commit`: push the dropped commit into the trash.
-    Push(Box<CommitInfo>),
-    /// `restore_commit` / squash-from-trash: remove the re-used commit.
-    Remove(CommitId),
-}
-
-impl TrashState {
-    /// Apply the staged trash op if `outcome` landed clean; keep it staged
-    /// while conflicts hold the rewrite back.
-    pub fn settle(&mut self, outcome: &SaveOutcome) {
-        if matches!(outcome, SaveOutcome::Conflicts { .. }) {
-            return;
-        }
-        match self.staged.take() {
-            Some(PendingTrashOp::Push(info)) => self.entries.push(*info),
-            Some(PendingTrashOp::Remove(id)) => self.entries.retain(|c| c.id != id),
-            None => {}
-        }
-    }
-}
-
-/// One independent editing session: a [`Repo`] and its session [`TrashState`],
+/// One independent editing session: a [`Repo`] and its session [`Trash`],
 /// each behind its own lock so different sessions run fully in parallel — only
 /// same-session tool calls serialize on the per-session repo mutex. Cheap to
 /// share via `Arc`.
 pub struct SessionSlot {
     pub(crate) repo: Mutex<Repo>,
-    pub(crate) trash: Mutex<TrashState>,
+    pub(crate) trash: Mutex<Trash>,
 }
 
 impl SessionSlot {
     pub(crate) fn new(repo: Repo) -> Self {
         Self {
             repo: Mutex::new(repo),
-            trash: Mutex::new(TrashState::default()),
+            trash: Mutex::new(Trash::new()),
         }
     }
 }
@@ -193,7 +158,7 @@ impl CommeditServer {
     /// and op-log, unlike `reload_repo`. A no-op while in sync or pending.
     pub(crate) async fn with_session<T, F>(&self, id: String, f: F) -> Result<T, ErrorData>
     where
-        F: FnOnce(&mut Repo, &mut TrashState) -> Result<T, ErrorData> + Send + 'static,
+        F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
         T: Send + 'static,
     {
         let sessions = self.sessions.clone();
@@ -501,11 +466,11 @@ pub fn find_commit(commits: &[CommitInfo], r: &str) -> Result<usize, ErrorData> 
 }
 
 /// The trash entry commit ref `r` resolves to.
-pub fn find_trashed(trash: &TrashState, r: &str) -> Result<CommitInfo, ErrorData> {
+pub fn find_trashed(trash: &Trash, r: &str) -> Result<CommitInfo, ErrorData> {
     let entries = trash
-        .entries
+        .entries()
         .iter()
-        .map(|c| RefEntry::of(c, c.clone()))
+        .map(|e| RefEntry::of(&e.info, e.info.clone()))
         .collect();
     resolve_ref(r, entries, || {
         invalid(format!(

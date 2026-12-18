@@ -300,8 +300,7 @@ impl CommeditServer {
             // Swap outside the registry lock so the old Repo's Drop (an index-cache
             // flush) doesn't hold up unrelated session lookups.
             *repo = fresh;
-            trash.entries.clear();
-            trash.staged = None;
+            trash.clear();
             Ok(Yaml(ReloadResp {
                 session: new_id,
                 head_sha: repo.head_commit_id().map(|id| id.hex()),

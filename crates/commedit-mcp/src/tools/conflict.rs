@@ -218,7 +218,7 @@ impl CommeditServer {
             }
             repo.abort().map_err(internal)?;
             // The aborted mutation's trash effect must not land.
-            trash.staged = None;
+            trash.discard_staged();
             Ok(AbortResp {
                 ok: true,
                 head_sha: repo.head_commit_id().map(|id| id.hex()),

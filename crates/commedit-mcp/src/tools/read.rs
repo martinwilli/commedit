@@ -35,7 +35,7 @@ impl CommeditServer {
         Parameters(req): Parameters<ListHistoryReq>,
     ) -> Result<Yaml<ListHistoryResp>, ErrorData> {
         self.with_session(req.session.session.clone(), move |repo, trash| {
-            let trash_count = trash.entries.len();
+            let trash_count = trash.entries().len();
             // Opt-in working-copy block (snapshots the disk), folded in to save a
             // separate working_copy_status round-trip.
             let working_copy = if req.working_copy.unwrap_or(false) {
@@ -97,7 +97,12 @@ impl CommeditServer {
                     .into_iter()
                     .map(|e| RefEntry::of(&e.info, e.info.clone())),
             );
-            entries.extend(trash.entries.iter().map(|c| RefEntry::of(c, c.clone())));
+            entries.extend(
+                trash
+                    .entries()
+                    .iter()
+                    .map(|e| RefEntry::of(&e.info, e.info.clone())),
+            );
             let info = resolve_ref(&req.commit, entries, || {
                 invalid(format!(
                     "commit {} not found in the branch history, the working copy or the \
@@ -138,9 +143,9 @@ impl CommeditServer {
             let abbrev = IdAbbrev::new(&repo.repo);
             Ok(ListTrashResp {
                 commits: trash
-                    .entries
+                    .entries()
                     .iter()
-                    .map(|c| commit_dto(c, &root, &refs, &abbrev, DetailFields::ALL))
+                    .map(|e| commit_dto(&e.info, &root, &refs, &abbrev, DetailFields::ALL))
                     .collect(),
             })
         })
@@ -192,7 +197,10 @@ impl CommeditServer {
                         commits[idx].subject.clone(),
                     )
                 } else {
-                    let trash_entries = trash.entries.iter().map(|c| RefEntry::of(c, c.clone()));
+                    let trash_entries = trash
+                        .entries()
+                        .iter()
+                        .map(|e| RefEntry::of(&e.info, e.info.clone()));
                     let info = resolve_ref(&req.source, trash_entries.collect(), || {
                         invalid(format!(
                             "source {} is neither in the branch history nor in the trash \

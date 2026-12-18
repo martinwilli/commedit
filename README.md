@@ -209,7 +209,13 @@ an interactive-rebase session.
   `Ctrl+Shift+V`. The toggle stays greyed out until `claude` is on your `PATH`
   and the commedit plugin is installed, enabled and recent enough, as an older
   plugin would open a session of its own behind the window; its tooltip says
-  what's missing and how to fix it, and **Reload** checks again. Any other
+  what's missing and how to fix it, and **Reload** checks again. Rather have
+  Claude in your own terminal and theme? `commedit --claude [PATH] [BRANCH]`
+  starts the window detached and turns the terminal you launched it from into a
+  Claude session on that window, after the same checks; arguments after `--` go
+  to `claude`, so `commedit --claude -- --continue` picks up where you left off.
+  From then on either one can quit without the other, and the window's output
+  goes to a log in your runtime dir (`$XDG_RUNTIME_DIR/commedit/`). Any other
   terminal or agent harness can attach to the window as well: the window prints
   `COMMEDIT_UI_SOCKET=…` on startup, and the commedit MCP server started with
   that variable set drives the window's session instead of opening its own.
@@ -326,6 +332,7 @@ cargo build                 # build the workspace
 cargo test                  # run the engine and integration tests
 cargo run -p commedit-gtk -- /path/to/repo  # launch the app against a repo (defaults to ".")
 cargo run -p commedit-gtk -- /path/to/repo feature  # edit a branch you haven't checked out
+cargo run -p commedit-gtk -- --claude /path/to/repo  # the window detached, Claude in this terminal
 ```
 
 ## Use from AI agents (Claude Code plugin)

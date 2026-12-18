@@ -109,9 +109,24 @@ fn sync_refuses_an_out_of_band_branch_switch() {
     common::git(dir, &["checkout", "-q", "-b", "other"]);
     let err = repo
         .sync_to_git_head()
-        .expect_err("branch switch must refuse");
+        .expect_err("branch switch must refuse")
+        .to_string();
     assert!(
-        err.to_string().contains("branch changed"),
+        err.contains("HEAD moved from branch 'main' to branch 'other' outside commedit"),
         "unexpected error: {err}"
     );
+
+    // A detached HEAD, as a rebase leaves it while it runs, is told apart.
+    common::git(dir, &["checkout", "-q", "--detach", "main"]);
+    let err = repo
+        .sync_to_git_head()
+        .expect_err("a detached HEAD must refuse")
+        .to_string();
+    assert!(
+        err.contains("HEAD was detached from branch 'main' outside commedit"),
+        "unexpected error: {err}"
+    );
+    // Back on the branch, the sync follows again.
+    common::git(dir, &["checkout", "-q", "main"]);
+    assert!(!repo.sync_to_git_head().expect("sync"), "nothing moved");
 }

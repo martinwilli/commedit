@@ -1844,9 +1844,19 @@ fn an_out_of_band_branch_switch_in_a_sibling_worktree_errors() {
         .expect_err("a stale worktree mapping must error");
     let msg = err.to_string();
     assert!(
-        msg.contains("changed its checked-out branch outside commedit")
+        msg.contains("moved from branch 'feature' to branch 'other' outside commedit")
             && msg.contains("reopen the repository"),
         "the error tells the user to reopen: {msg}"
+    );
+    // A detached HEAD there, as a rebase leaves it, says so.
+    common::git(&wt, &["checkout", "-q", "--detach"]);
+    let msg = repo
+        .snapshot_working_copy()
+        .expect_err("a detached sibling must error")
+        .to_string();
+    assert!(
+        msg.contains("was detached from branch 'feature' outside commedit"),
+        "{msg}"
     );
     common::git(dir, &["fsck", "--no-progress"]);
 }

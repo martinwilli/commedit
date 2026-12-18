@@ -64,6 +64,7 @@ mod dragdrop;
 mod fontsize;
 mod git_watch;
 mod lanebranch;
+mod launcher;
 mod linenums;
 mod msglint;
 mod ruler;
@@ -111,6 +112,11 @@ fn main() {
     // `commedit [PATH] [BRANCH]`: an optional repo path and an optional branch to
     // edit (which need not be checked out). See `commedit_engine::cli`.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--claude` starts the window detached and turns this process into claude
+    // on the window's socket, before GTK or any thread is up. See `launcher`.
+    if let Some((commedit_args, claude_args)) = launcher::split_args(&args) {
+        launcher::run(&commedit_args, &claude_args);
+    }
     let (repo_path, branch) = commedit_engine::cli::parse_repo_and_branch(&args);
 
     // Each invocation targets its own repo path, so GTK's single-instance
@@ -198,6 +204,8 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
     ) {
         Ok(repo) => Rc::new(RefCell::new(repo)),
         Err(err) => {
+            // Also on stderr, for `--claude` to show from the window's log.
+            eprintln!("commedit: unable to open {}: {err:#}", repo_path.display());
             present_error(
                 app,
                 "Unable to open repository",

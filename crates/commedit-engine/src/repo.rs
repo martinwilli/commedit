@@ -1728,7 +1728,7 @@ fn head_name(branch: Option<&str>) -> String {
 /// commedit edits the history of an *existing* git repo and never creates one, so
 /// a `start` with no git repo in itself or any ancestor is refused. The error
 /// keeps the "not a git repository" wording the rest of the contract relies on.
-fn find_git_root(start: &Path) -> Result<PathBuf> {
+pub fn find_git_root(start: &Path) -> Result<PathBuf> {
     // Resolve to an absolute, symlink-free path first: the parent walk then
     // terminates at the filesystem root rather than at a relative path's empty
     // parent, and a file path (e.g. a path to a tracked file) climbs to its

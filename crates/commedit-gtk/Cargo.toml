@@ -22,6 +22,8 @@ sourceview5 = { version = "0.11", features = ["v5_4"] }
 vte4 = "0.10"
 libspelling = "0.5"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+# Reads `claude plugin list --json` for the Claude pane.
+serde_json = "1"
 # Only for the error type of commedit-mcp's SessionHost.
 rmcp = { version = "3.4", default-features = false }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync"] }

@@ -288,6 +288,7 @@ dependencies = [
  "gtk4",
  "libspelling",
  "rmcp",
+ "serde_json",
  "sourceview5",
  "syntect",
  "tempfile",

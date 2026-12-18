@@ -4087,7 +4087,11 @@ fn build_ui(app: &Application, repo_path: PathBuf, branch: Option<String>) {
         let history_limit = history_limit.clone();
         let compare_button = compare_button.clone();
         let render_compare = render_compare.clone();
+        let agent_pane = agent_pane.clone();
         move |_| {
+            // A Reload is also how to pick up a Claude Code or commedit
+            // plugin installed or updated since, so check for them again.
+            agent_pane.probe();
             // Open the new session before dropping the old one, so a failed
             // reload leaves the current state untouched (concurrent sessions
             // are supported, so the brief overlap is fine). Cached like the

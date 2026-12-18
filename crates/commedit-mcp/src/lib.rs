@@ -9,6 +9,7 @@ pub mod convert;
 pub mod dto;
 pub mod error;
 pub mod host;
+pub mod proxy;
 pub mod server;
 pub mod session;
 pub mod tools;

@@ -7,64 +7,18 @@
 mod common;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use commedit_engine::index_cache::IndexCache;
 use commedit_engine::repo::Repo;
-use commedit_engine::trash::Trash;
 use commedit_mcp::dto::{
     AbsorbWorkingCopyReq, EditMessageReq, ListHistoryReq, OpenSessionReq, ReloadRepoReq,
 };
-use commedit_mcp::error::invalid;
-use commedit_mcp::host::{Access, SessionHost, SessionJob};
 use commedit_mcp::server::CommeditServer;
-use common::{expect_err, git, git_log_subjects, init_repo, open_server, sel};
+use common::{expect_err, git, git_log_subjects, init_repo, open_server, sel, TestHost, UNSAVED};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{ErrorData, ServerHandler};
+use rmcp::ServerHandler;
 use tempfile::TempDir;
-
-/// What the test host refuses a write with while `dirty`.
-const UNSAVED: &str = "the window has unsaved edits (message)";
-
-/// A stand-in for the window: owns the Repo and Trash on a dedicated thread
-/// (the window's main thread) and runs the jobs there in order, refusing a
-/// write while `dirty` is set.
-struct TestHost {
-    jobs: mpsc::Sender<(Access, SessionJob)>,
-    dirty: Arc<AtomicBool>,
-}
-
-impl TestHost {
-    fn spawn(mut repo: Repo) -> Arc<Self> {
-        let (jobs, queue) = mpsc::channel::<(Access, SessionJob)>();
-        let dirty = Arc::new(AtomicBool::new(false));
-        let unsaved = dirty.clone();
-        std::thread::spawn(move || {
-            let mut trash = Trash::new();
-            for (access, job) in queue {
-                if access == Access::Write && unsaved.load(Ordering::SeqCst) {
-                    job(Err(invalid(UNSAVED)));
-                } else {
-                    job(Ok((&mut repo, &mut trash)));
-                }
-            }
-        });
-        Arc::new(Self { jobs, dirty })
-    }
-
-    fn set_dirty(&self, dirty: bool) {
-        self.dirty.store(dirty, Ordering::SeqCst);
-    }
-}
-
-impl SessionHost for TestHost {
-    fn submit(&self, access: Access, job: SessionJob) -> Result<(), ErrorData> {
-        self.jobs
-            .send((access, job))
-            .map_err(|_| ErrorData::internal_error("the window is gone", None))
-    }
-}
 
 /// A server hosted by a [`TestHost`] over the checked-out branch at `dir`.
 async fn hosted(dir: &Path) -> (CommeditServer, Arc<TestHost>) {

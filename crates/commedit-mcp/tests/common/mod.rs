@@ -1,6 +1,6 @@
 //! Shared helpers for the MCP handler tests: building scratch git repos and
 //! inspecting them with plain `git` (copied from the engine's test helpers),
-//! plus constructing a server against such a repo.
+//! plus constructing a server against such a repo, standalone or hosted.
 //!
 //! Each test binary uses a subset of these helpers, so some appear unused per
 //! binary.
@@ -8,18 +8,66 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use commedit_engine::graph::compute_graph;
 use commedit_engine::history::{CommitInfo, ReorderMove};
 use commedit_engine::repo::Repo;
+use commedit_engine::trash::Trash;
 use commedit_mcp::dto::SessionSel;
+use commedit_mcp::error::invalid;
+use commedit_mcp::host::{Access, SessionHost, SessionJob};
 use commedit_mcp::server::CommeditServer;
+use rmcp::ErrorData;
 
 /// Open a server session over the repo at `dir`, the way `main` does. The launch
 /// session's id is the checked-out branch's short-name — `init_repo` uses `main`,
 /// so [`sel`]`("main")` addresses it.
 pub fn open_server(dir: &Path) -> CommeditServer {
     CommeditServer::new(Repo::open(dir).expect("opening the scratch repo"))
+}
+
+/// What a [`TestHost`] refuses a write with while dirty.
+pub const UNSAVED: &str = "the window has unsaved edits (message)";
+
+/// A stand-in for a comm(ed)it window: owns the Repo and Trash on a dedicated
+/// thread (the window's main thread) and runs the jobs there in order,
+/// refusing a write while `dirty` is set.
+pub struct TestHost {
+    jobs: mpsc::Sender<(Access, SessionJob)>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl TestHost {
+    pub fn spawn(mut repo: Repo) -> Arc<Self> {
+        let (jobs, queue) = mpsc::channel::<(Access, SessionJob)>();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let unsaved = dirty.clone();
+        std::thread::spawn(move || {
+            let mut trash = Trash::new();
+            for (access, job) in queue {
+                if access == Access::Write && unsaved.load(Ordering::SeqCst) {
+                    job(Err(invalid(UNSAVED)));
+                } else {
+                    job(Ok((&mut repo, &mut trash)));
+                }
+            }
+        });
+        Arc::new(Self { jobs, dirty })
+    }
+
+    pub fn set_dirty(&self, dirty: bool) {
+        self.dirty.store(dirty, Ordering::SeqCst);
+    }
+}
+
+impl SessionHost for TestHost {
+    fn submit(&self, access: Access, job: SessionJob) -> Result<(), ErrorData> {
+        self.jobs
+            .send((access, job))
+            .map_err(|_| ErrorData::internal_error("the window is gone", None))
+    }
 }
 
 /// The session selector for id `id` — every session-operating tool now requires

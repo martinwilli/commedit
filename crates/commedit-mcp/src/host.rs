@@ -3,10 +3,15 @@
 //! instead of locking it here, each tool call's work travels to the host as a
 //! [`SessionJob`] and its result comes back over a oneshot channel.
 
+use std::sync::Arc;
+
 use commedit_engine::repo::Repo;
 use commedit_engine::trash::Trash;
-use rmcp::ErrorData;
+use rmcp::{ErrorData, ServiceExt};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
+
+use crate::server::CommeditServer;
 
 /// What a tool call's work may do to the session, so a host can gate it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,4 +61,37 @@ where
     rx.await.map_err(|_| {
         ErrorData::internal_error("the session host dropped the request unanswered", None)
     })?
+}
+
+/// Serve `host`'s session to every client that connects to `listener`, each
+/// over an MCP connection of its own (a comm(ed)it window's agent socket, which
+/// [`crate::proxy::run`] connects stdio to). Returns only when accepting fails.
+/// Every connection funnels its work into the host's one queue, so the agent,
+/// its subagents and any hook clients serialize.
+pub async fn serve_socket(
+    listener: UnixListener,
+    host: Arc<dyn SessionHost>,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        // new_hosted() waits for the host to answer a first job, which must not
+        // hold up the next client.
+        tokio::spawn(serve_connection(stream, host.clone()));
+    }
+}
+
+async fn serve_connection(stream: UnixStream, host: Arc<dyn SessionHost>) {
+    let server = match CommeditServer::new_hosted(host).await {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::warn!(error = %err.message, "the session host refused a connection");
+            return;
+        }
+    };
+    match server.serve(stream).await {
+        Ok(service) => {
+            let _ = service.waiting().await;
+        }
+        Err(err) => tracing::warn!(error = %err, "starting an MCP connection"),
+    }
 }

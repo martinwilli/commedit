@@ -6,6 +6,12 @@
 //! branch edits a branch that need not be checked out — see
 //! `commedit_engine::cli`). The MCP client owns the process lifecycle — one
 //! server instance is one editing session.
+//!
+//! With `COMMEDIT_UI_SOCKET` set (a comm(ed)it window's agent socket) it opens
+//! no session but proxies stdio to the window, which serves its own; the path
+//! and branch arguments are then ignored (see `commedit_mcp::proxy`).
+
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use rmcp::transport::stdio;
@@ -22,6 +28,19 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
+
+    if let Some(socket) = std::env::var_os("COMMEDIT_UI_SOCKET").filter(|s| !s.is_empty()) {
+        let proxied =
+            commedit_mcp::proxy::run(Path::new(&socket), tokio::io::stdin(), tokio::io::stdout())
+                .await;
+        // Exit right here: a read still blocked on stdin would otherwise hold
+        // up the runtime's shutdown.
+        if let Err(err) = proxied {
+            eprintln!("Error: {err:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (path, branch) = commedit_engine::cli::parse_repo_and_branch(&args);

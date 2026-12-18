@@ -44,7 +44,9 @@ async fn main() -> Result<()> {
     // Grab the registry handle before `serve` consumes the server, so every
     // session's index cache can be flushed at clean shutdown (the engine's `Drop`
     // is the backstop).
-    let sessions = server.sessions_handle();
+    let sessions = server
+        .sessions_handle()
+        .expect("a standalone server keeps a session registry");
     let service = server.serve(stdio()).await.context("starting MCP server")?;
     service.waiting().await.context("serving MCP")?;
 

@@ -20,7 +20,8 @@ use rmcp::ErrorData;
 use crate::convert::{save_result_dto, topology_slice, wc_entry_dto};
 use crate::dto::{IdentityFieldsDto, SessionInfoDto, WorkingCopyStatusResp};
 use crate::error::{internal, invalid};
-use crate::server::CommeditServer;
+use crate::host::{self, Access};
+use crate::server::{Backend, CommeditServer};
 
 /// One independent editing session: a [`Repo`] and its session [`Trash`],
 /// each behind its own lock so different sessions run fully in parallel — only
@@ -146,12 +147,8 @@ pub(crate) fn sessions_view(registry: &Mutex<SessionRegistry>) -> Vec<SessionInf
 }
 
 impl CommeditServer {
-    /// Run read-only work `f` against the named session on the blocking thread
-    /// pool. Work that may change the session goes through
-    /// [`Self::with_session_mut`] instead. The per-session repo mutex serializes
-    /// that session's tool work (single writer for free) without blocking other
-    /// sessions; the registry lock is held only to resolve + clone the slot,
-    /// never across the blocking work or an `.await`.
+    /// Run read-only work `f` against the named session. Work that may change
+    /// the session goes through [`Self::with_session_mut`] instead.
     ///
     /// First catches the session up to a git HEAD that moved out of band (a plain
     /// `git commit` the caller made on top of HEAD): jj imports git state only at
@@ -163,36 +160,98 @@ impl CommeditServer {
         F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
         T: Send + 'static,
     {
-        let sessions = self.sessions.clone();
-        tokio::task::spawn_blocking(move || {
-            // Short registry lock: resolve + clone the slot, then release it before
-            // the (long) per-session work so other sessions run in parallel.
-            let slot = {
-                let registry = sessions.lock().unwrap_or_else(PoisonError::into_inner);
-                resolve_slot(&registry, &id)?
-            };
-            let mut repo = slot.repo.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut trash = slot.trash.lock().unwrap_or_else(PoisonError::into_inner);
-            repo.sync_to_git_head().map_err(internal)?;
-            f(&mut repo, &mut trash)
-        })
-        .await
-        .map_err(|e| ErrorData::internal_error(format!("worker task failed: {e}"), None))?
+        self.run_session(Access::Read, id, f).await
     }
 
     /// Like [`Self::with_session`], for work that may change the session: a
     /// rewrite, a time-travel, a working-copy commit, fold or discard, or a
     /// conflict resolution. A dry run only reads, so it takes `with_session`.
-    /// Standalone both run alike; the split is for a host that shares the
-    /// session with a UI, which must hold writes back while the user has
-    /// unsaved edits and refresh after one.
+    /// Standalone both run alike; a window host refuses this kind while the
+    /// user has unsaved edits, and refreshes after it.
     pub(crate) async fn with_session_mut<T, F>(&self, id: String, f: F) -> Result<T, ErrorData>
     where
         F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
         T: Send + 'static,
     {
-        self.with_session(id, f).await
+        self.run_session(Access::Write, id, f).await
     }
+
+    /// Run `f` after the HEAD catch-up, against a registry slot on the blocking
+    /// thread pool or as a job on the host's thread.
+    async fn run_session<T, F>(&self, access: Access, id: String, f: F) -> Result<T, ErrorData>
+    where
+        F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
+        T: Send + 'static,
+    {
+        let work = move |repo: &mut Repo, trash: &mut Trash| {
+            repo.sync_to_git_head().map_err(internal)?;
+            f(repo, trash)
+        };
+        match &self.backend {
+            Backend::Registry(sessions) => run_registered(sessions.clone(), id, work).await,
+            Backend::Hosted(host) => {
+                // The host's session id can change under us (the user picks
+                // another branch), so check it on the host's own thread.
+                host::run(&**host, access, move |repo, trash| {
+                    ensure_hosted_session(&id, repo)?;
+                    work(repo, trash)
+                })
+                .await
+            }
+        }
+    }
+
+    /// The session registry, or a refusal on a hosted server, where the user
+    /// manages the one session in the window; `hint` says how.
+    pub(crate) fn registry(&self, hint: &str) -> Result<Arc<Mutex<SessionRegistry>>, ErrorData> {
+        match &self.backend {
+            Backend::Registry(sessions) => Ok(sessions.clone()),
+            Backend::Hosted(_) => Err(invalid(format!(
+                "this server is bound to a comm(ed)it window and serves only its session; \
+                 {hint}"
+            ))),
+        }
+    }
+}
+
+/// Run `f` against registry session `id` on the blocking thread pool. The
+/// per-session repo mutex serializes that session's tool work (single writer
+/// for free) without blocking other sessions; the registry lock is held only to
+/// resolve + clone the slot, never across the blocking work or an `.await`.
+async fn run_registered<T, F>(
+    sessions: Arc<Mutex<SessionRegistry>>,
+    id: String,
+    f: F,
+) -> Result<T, ErrorData>
+where
+    F: FnOnce(&mut Repo, &mut Trash) -> Result<T, ErrorData> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        // Short registry lock: resolve + clone the slot, then release it before
+        // the (long) per-session work so other sessions run in parallel.
+        let slot = {
+            let registry = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            resolve_slot(&registry, &id)?
+        };
+        let mut repo = slot.repo.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut trash = slot.trash.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut repo, &mut trash)
+    })
+    .await
+    .map_err(|e| ErrorData::internal_error(format!("worker task failed: {e}"), None))?
+}
+
+/// Refuse work for any session but the one a host serves, naming that one.
+fn ensure_hosted_session(id: &str, repo: &Repo) -> Result<(), ErrorData> {
+    let served = session_id_for(repo);
+    if id != served {
+        return Err(invalid(format!(
+            "no session '{id}' here: this server is bound to a comm(ed)it window, which \
+             edits session '{served}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a mutation (or time-travel) while a conflicted rewrite is held: the

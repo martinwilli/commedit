@@ -164,10 +164,13 @@ fn new_edit_after_undo_truncates_redo() {
     let first = id_of(&repo, "edit A");
     repo.rewrite_message(&first, "edit B").expect("edit B");
     assert_eq!(repo.session_ops().len(), 2);
+    let ids: Vec<String> = repo.session_ops().iter().map(|op| op.id()).collect();
+    assert_ne!(ids[0], ids[1]);
 
     repo.undo().expect("undo to A");
     assert_eq!(repo.op_cursor(), 1);
     assert!(repo.can_redo());
+    assert_eq!(repo.session_ops()[1].id(), ids[1], "undo keeps the op");
 
     // A fresh edit from the back-jumped state truncates the unreachable "edit B".
     let first = id_of(&repo, "edit A");
@@ -176,6 +179,8 @@ fn new_edit_after_undo_truncates_redo() {
     assert_eq!(repo.op_cursor(), 2);
     assert!(!repo.can_redo());
     assert_eq!(repo.session_ops()[1].label(), "Edit message of \"edit A\"");
+    assert_eq!(repo.session_ops()[0].id(), ids[0]);
+    assert_ne!(repo.session_ops()[1].id(), ids[1]);
     assert_eq!(common::git_log_subjects(dir), vec!["second", "edit C"]);
     common::git(dir, &["fsck", "--no-progress"]);
 }
